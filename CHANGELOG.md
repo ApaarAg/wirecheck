@@ -14,6 +14,8 @@
 - WC202 reports an old `with` or `async with` on a function or method that lost `@contextmanager` or
   `@asynccontextmanager` and still yields (#327).
 - WC202 reports an old `len(load())` or `load()[0]` on a function or method that became a generator (#326).
+- WC203 reports an entry point in `pyproject.toml` whose function the change removes or renames, such as
+  `shop = "app.cli:main"` after `main` is deleted (#95).
 - WC403 warns when a new test has the name of another test in the same module or class, so only one of them runs (#107).
 - WC403 reports the tests of a class that `__test__ = False`, or a skip that `setUp`, `setup_method` or `setup_class`
   always reaches, switches off (#88).
@@ -21,6 +23,8 @@
 **Fewer false alarms**
 - The claim check and `wirecheck trust` read the test runs of a Claude Code subagent from its own log (#381). They count
   only when nothing else could have changed the files meanwhile; otherwise the answer stays `unknown`.
+- WC101 and WC103 leave a submodule alone that git ignores, such as `from app import thing_pb2` with `*_pb2.py` in
+  `.gitignore` (#85).
 - WC103 knows that `from app import Net` gives a class when `app/__init__.py` imports it from `Net.py` (#279).
 - WC103 leaves an attribute alone that `hasattr`, `except AttributeError` or `pytest.raises(AttributeError)` guards, and
   one that another copy of the module defines, such as a file next to a script (#279).

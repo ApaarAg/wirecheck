@@ -8,6 +8,7 @@ import builtins
 import io
 import re
 import tokenize
+import tomllib
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
@@ -35,6 +36,7 @@ from ..pyfacts import (
 )
 from ..pyparse import _SUPPRESS_RE, _dotted, _ignored_rules
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
+from .existence import _script_entry_line, defined_in_any_copy
 from .wiring import _catches_key_error, _read_text, _suppresses_key_error
 
 
@@ -1942,6 +1944,7 @@ def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
         }
         if removed:
             gone[m.name] = removed
+    yield from _dangling_entry_points(ctx, gone)
     moved = _moved_modules(ctx)
     if not gone and not moved:
         return
@@ -2184,6 +2187,65 @@ def _still_started(ctx: CheckContext) -> Iterator[Finding]:
                 yield finding(
                     "WC203", Severity.ERROR, rel, number, f"still starts `{name}`, which this change {what}", hint, name
                 )
+
+
+def _entry_points(text: str) -> dict[tuple[str, str], str]:
+    """{(table, command): target} for everything `pyproject.toml` installs as a command, a GUI command or a plugin."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return {}
+    project = data.get("project")
+    poetry = data.get("tool", {}).get("poetry") if isinstance(data.get("tool"), dict) else None
+    tables = {}
+    if isinstance(project, dict):
+        tables = {f"project.{key}": project.get(key) for key in ("scripts", "gui-scripts")}
+        groups = project.get("entry-points")
+        if isinstance(groups, dict):
+            tables.update({f"project.entry-points.{group}": values for group, values in groups.items()})
+    if isinstance(poetry, dict):
+        tables["tool.poetry.scripts"] = poetry.get("scripts")
+    return {
+        (table, name): target
+        for table, values in tables.items()
+        if isinstance(values, dict)
+        for name, target in values.items()
+        if isinstance(target, str)
+    }
+
+
+def _dangling_entry_points(ctx: CheckContext, gone: dict[str, dict[str, str]]) -> Iterator[Finding]:
+    """An entry point in `pyproject.toml` whose function the change removes, while its module stays."""
+    if not gone:
+        return
+    for rel in ctx.index.text_files:
+        if PurePosixPath(rel).name != "pyproject.toml" or ctx.is_test_data(rel):
+            continue
+        lines = _config_lines(ctx.index, rel)
+        before = _entry_points(ctx.changes.base_sources.get(rel) or "")
+        for entry, value in _entry_points("\n".join(lines)).items():
+            if before.get(entry, value) != value:
+                continue  # a target that this change wrote: WC101
+            # `app.cli:main`, `app.cli:App.run` (the class is what the module has to define), `app.cli:main [extra]`
+            module, _, attr = value.partition("[")[0].partition(":")
+            module, name = module.strip(), attr.strip().split(".")[0]
+            if name not in gone.get(module, {}) or defined_in_any_copy(ctx, module, name):
+                continue
+            line = _script_entry_line(lines, entry, value, _entry_points)
+            ignore = _SUPPRESS_RE.search(lines[line - 1])
+            if ignore and {"*", "WC203"} & set(_ignored_rules(ignore[1])):
+                continue
+            new = gone[module][name]
+            yield finding(
+                "WC203",
+                Severity.ERROR,
+                rel,
+                line,
+                f"`{entry[1]}` still starts `{module}:{name}`, which this change "
+                + (f"renamed to `{new}`" if new else "removes"),
+                f"Change it to `{module}:{new}` here." if new else f"Remove this entry, or keep `{name}`.",
+                f"{module}.{name}",
+            )
 
 
 def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Finding:

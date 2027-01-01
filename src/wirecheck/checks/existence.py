@@ -403,6 +403,11 @@ def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
     return ctx.index.is_ignored(_candidate_paths(ctx, dotted))  # generated code such as protobuf or schema classes
 
 
+def _generated_submodule(ctx: CheckContext, target: Module, name: str) -> bool:
+    """`name` is a file in the package `target` that git ignores, such as `thing_pb2`, so it is made by a tool."""
+    return target.is_package and ctx.index.is_ignored(_candidate_paths(ctx, f"{target.name}.{name}"))
+
+
 def _top_level_import_graph(
     ctx: CheckContext,
 ) -> dict[str, list[tuple[str, str | None, int]]]:
@@ -576,6 +581,8 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
                     continue  # another package of the same name defines it (monorepos)
                 if target.is_package and ctx.deps.is_external(imp.module.split(".")[0]):
                     continue  # a namespace shared with an installed library, e.g. `opentelemetry`
+                if _generated_submodule(ctx, target, imp.name):
+                    continue
                 hint = did_you_mean(imp.name, _public_names(target))
                 yield finding(
                     "WC101",
@@ -633,7 +640,7 @@ def _script_entries(text: str) -> dict[tuple[str, str], str]:
     return entries
 
 
-def _script_entry_line(lines: list[str], entry: tuple[str, str], value: str) -> int:
+def _script_entry_line(lines: list[str], entry: tuple[str, str], value: str, read=_script_entries) -> int:
     """Locate a simple entry in its table, not another entry with the same value."""
     header = ""
     for number, raw in enumerate(lines, 1):
@@ -643,7 +650,7 @@ def _script_entry_line(lines: list[str], entry: tuple[str, str], value: str) -> 
         if "=" not in raw or stripped.startswith("#") or (value not in raw and "\\" not in raw):
             continue
         try:
-            if _script_entries(f"{header}\n{raw}").get(entry) == value:
+            if read(f"{header}\n{raw}").get(entry) == value:
                 return number
         except tomllib.TOMLDecodeError:
             continue
@@ -1355,6 +1362,8 @@ def unresolved_module_attributes(ctx: CheckContext) -> Iterator[Finding]:
                 continue  # in a file next to this one, in another package, or in one we cannot read (`app/fast.pyx`)
             if ctx.deps.is_external(target.name.split(".")[0]):
                 continue  # the name may refer to a third-party library rather than this module
+            if _generated_submodule(ctx, target, ref.attr):
+                continue
             reported.add((ref.base, ref.attr))
             yield finding(
                 "WC103",

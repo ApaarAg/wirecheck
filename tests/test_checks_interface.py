@@ -2188,6 +2188,94 @@ def test_wc201_correct_replace_calls_are_silent(repo, body):
     assert not findings_for(repo.check(), "WC201")
 
 
+_CLI = (
+    "def main():\n    return 1\n\n\ndef admin():\n    return 2\n\n\nclass App:\n    def run(self):\n        return 3\n"
+)
+
+
+def _installed(tmp_path, entries: str, cli: str = _CLI) -> Repo:
+    manifest = f'[project]\nname = "shop"\nversion = "1"\n\n{entries}'
+    return Repo(tmp_path).write({"app/__init__.py": "", "app/cli.py": cli, "pyproject.toml": manifest}).commit()
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "project.scripts",
+        "project.gui-scripts",
+        'project.entry-points."shop.plugins"',
+        "project.entry-points.pytest11",
+        "tool.poetry.scripts",
+    ],
+)
+@pytest.mark.parametrize("target", ["app.cli:main", "app.cli:main [fast]", "app.cli : main"])
+def test_wc203_entry_point_of_a_deleted_function(tmp_path, table, target):
+    repo = _installed(tmp_path, f'[{table}]\nadmin = "app.cli:admin"\nshop = "{target}"\n')
+    repo.write({"app/cli.py": _CLI.replace("def main():\n    return 1\n\n\n", "")})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert (f.path, f.line, f.symbol) == ("pyproject.toml", 7, "app.cli.main") and f.severity == "error"
+    assert "`shop`" in f.message and "removes" in f.message
+
+
+def test_wc203_entry_point_of_a_renamed_function_names_the_new_one(tmp_path):
+    repo = _installed(tmp_path, '[project.scripts]\nshop = "app.cli:main"\n')
+    repo.write({"app/cli.py": _CLI.replace("def main", "def start")})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert "renamed to `start`" in f.message and "`app.cli:start`" in f.hint
+
+
+def test_wc203_entry_point_of_a_deleted_class(tmp_path):
+    repo = _installed(tmp_path, '[project.scripts]\nshop = "app.cli:App.run"\n')
+    repo.write({"app/cli.py": _CLI.split("class App")[0]})
+    assert [f.symbol for f in findings_for(repo.check(), "WC203")] == ["app.cli.App"]
+
+
+def test_wc203_two_entry_points_of_one_deleted_function_have_their_own_lines(tmp_path):
+    entries = '[project.scripts]\na = "app.cli:main"\n\n[project.entry-points.shop]\nb = "app.cli:main"\n'
+    repo = _installed(tmp_path, entries)
+    repo.write({"app/cli.py": _CLI.replace("def main", "def _gone").replace("return 1", "return 9")})
+    assert [f.line for f in findings_for(repo.check(), "WC203")] == [6, 9]
+
+
+def test_wc203_entry_point_staged(tmp_path):
+    repo = _installed(tmp_path, '[project.scripts]\nshop = "app.cli:main"\n')
+    repo.write({"app/cli.py": "X = 1\n"}).git("add", "-A")
+    assert [f.symbol for f in findings_for(repo.check(staged=True), "WC203")] == ["app.cli.main"]
+
+
+@pytest.mark.parametrize(
+    "entry, cli",
+    [
+        ('shop = "app.cli:main"', _CLI + "\n\ndef extra():\n    return 4\n"),  # still there
+        ('shop = "app.cli:main"', "from app.start import main\n"),  # moved, and still importable from here
+        ('shop = "app.cli:main"', "def __getattr__(name):\n    return print\n"),
+        ('shop = "click.cli:main"', "X = 1\n"),  # not in this project
+        ('# shop = "app.cli:main"', "X = 1\n"),
+        ('shop = "app.cli:main"  # wirecheck: ignore[WC203]', "X = 1\n"),
+    ],
+)
+def test_wc203_silent_for_an_entry_point_that_works_or_is_not_ours(tmp_path, entry, cli):
+    repo = _installed(tmp_path, f"[project.scripts]\n{entry}\n")
+    repo.write({"app/start.py": "def main():\n    return 1\n", "app/cli.py": cli})
+    assert not findings_for(repo.check(), "WC203")
+
+
+def test_wc203_silent_for_an_entry_point_renamed_in_both_places(tmp_path):
+    repo = _installed(tmp_path, '[project.scripts]\nshop = "app.cli:main"\n')
+    manifest = (repo.root / "pyproject.toml").read_text(encoding="utf-8")
+    repo.write({"app/cli.py": _CLI.replace("def main", "def start")})
+    repo.write({"pyproject.toml": manifest.replace("cli:main", "cli:start")})
+    assert not {"WC101", "WC203"} & set(repo.rules())
+
+
+def test_wc203_leaves_a_new_target_to_wc101(tmp_path):
+    repo = _installed(tmp_path, '[project.scripts]\nshop = "app.cli:admin"\n')
+    manifest = (repo.root / "pyproject.toml").read_text(encoding="utf-8")
+    repo.write({"app/cli.py": _CLI.replace("def main():\n    return 1\n\n\n", "")})
+    repo.write({"pyproject.toml": manifest.replace("cli:admin", "cli:main")})
+    assert [f.rule for f in repo.check().findings if f.rule in ("WC101", "WC203")] == ["WC101"]
+
+
 def _started_project(repo, config: str, text: str) -> None:
     files = {"app/worker.py": "def main():\n    pass\n", "scripts/release.py": "print(1)\n", config: text}
     repo.write(files).commit("programs")

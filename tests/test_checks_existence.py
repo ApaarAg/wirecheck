@@ -1784,6 +1784,51 @@ def test_wc101_ignores_gitignored_module(tmp_path):
     assert [f.symbol for f in wc101] == ["app.missing", "app.missing"]
 
 
+def _generated_repo(tmp_path, ignore: str = "*_pb2.py\n") -> Repo:
+    return Repo(tmp_path).write({".gitignore": ignore, "app/__init__.py": "", "app/store.py": "X = 1\n"}).commit()
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "from app import thing_pb2\n\nthing_pb2.Message()\n",
+        "from . import thing_pb2\n\nthing_pb2.Message()\n",
+        "import app.thing_pb2\n\napp.thing_pb2.Message()\n",
+        "import app.store\nimport app.thing_pb2 as pb\n\npb.Message()\napp.thing_pb2.Message()\n",
+    ],
+)
+def test_wc101_wc103_silent_for_a_generated_submodule(tmp_path, code):
+    repo = _generated_repo(tmp_path).write({"app/use.py": code})
+    assert not {"WC101", "WC103"} & set(repo.rules())
+
+
+def test_wc101_wc103_missing_name_next_to_a_generated_submodule(tmp_path):
+    repo = _generated_repo(tmp_path).write(
+        {"app/use.py": "import app.thing_pb2\nfrom app import nothing_here, thing_pb2\n\napp.nothing_else.run()\n"}
+    )
+    found = repo.check()
+    assert [(f.line, f.symbol) for f in findings_for(found, "WC101")] == [(2, "app.nothing_here")]
+    assert [(f.line, f.symbol) for f in findings_for(found, "WC103")] == [(4, "app.nothing_else")]
+
+
+def test_wc101_wc103_report_the_submodule_when_git_does_not_ignore_it(tmp_path):
+    repo = _generated_repo(tmp_path, ignore="*.log\n").write(
+        {"app/use.py": "from app import thing_pb2\nimport app.store\n\napp.thing_pb2.Message()\n"}
+    )
+    found = repo.check()
+    assert [f.symbol for f in findings_for(found, "WC101")] == ["app.thing_pb2"]
+    assert [f.symbol for f in findings_for(found, "WC103")] == ["app.thing_pb2"]
+
+
+def test_wc101_wc103_an_ignored_name_inside_a_plain_module_is_still_missing(tmp_path):
+    repo = _generated_repo(tmp_path).write(
+        {"app/use.py": "from app import store\nfrom app.store import thing_pb2\n\nstore.other_pb2.Message()\n"}
+    )
+    found = repo.check()
+    assert [f.symbol for f in findings_for(found, "WC101")] == ["app.store.thing_pb2"]
+    assert [f.symbol for f in findings_for(found, "WC103")] == ["app.store.other_pb2"]
+
+
 def test_syntax_error_already_present_at_base_is_information(tmp_path):
     repo = Repo(tmp_path).write({"app/__init__.py": "", "app/old.py": "print 'py2'\n"}).commit()
     repo.write({"app/old.py": "print 'py2'\nx = 1\n"})
