@@ -1456,7 +1456,8 @@ def _apply_shared_skips(mod: Module, tree: ast.Module) -> None:
                 if (name := pyfacts.dotted(d.func if isinstance(d, ast.Call) else d)).rsplit(".", 1)[-1]
                 in pyfacts.SKIP_NAMES
             ]
-            class_marks[stmt.name] = decorated + pyfacts.pytestmark_skips(stmt.body)
+            shared = decorated + pyfacts.pytestmark_skips(stmt.body)
+            class_marks[stmt.name] = shared + pyfacts.class_switch_offs(stmt)
     for sym in mod.symbols.values():
         if sym.test_asserts < 0:
             continue

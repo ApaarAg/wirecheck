@@ -422,6 +422,26 @@ def _unconditional_skip_mark(sym: Symbol, mark: str) -> bool:
     )
 
 
+def _class_switch_off(mark: str) -> bool:
+    """`__test__ = False`, or a skip in the setup of the class."""
+    return mark == pyfacts.SWITCHED_OFF or mark.split(": ")[0] in pyfacts.SKIPPING_SETUPS
+
+
+def _already_skipped(old: Symbol) -> bool:
+    """The test had a skip before that did not depend on an `if`."""
+    return any(
+        _class_switch_off(s) or (not s.startswith(pyfacts.SKIP_IN_IF) and s.rsplit(".", 1)[-1] in ("skip", "skipTest"))
+        for s in old.test_skips
+    )
+
+
+def _runs_in_a_subclass(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
+    """A base class that holds the tests and is switched off itself, while its subclasses run them."""
+    owner = sym.qualname.split(".")[0]
+    here = {base.split("[")[0] for info in m.classes.values() for base in info.bases}
+    return owner in here or bool(ctx.index.descendants(f"{m.name}.{owner}"))
+
+
 def _patched_call_hint(ctx: CheckContext, targets: list[str]) -> str:
     if len(targets) == 1:
         target = targets[0]
@@ -1752,6 +1772,10 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
             ]
             # A direct module skip and a pre-existing unconditional mark do not newly skip a test.
             # Leave the comparisons of existing non-module markers, skipif and xfail unchanged.
+            if any(map(_class_switch_off, added_skips)) and (
+                _already_skipped(old) or not _may_be_collected(m, new) or _runs_in_a_subclass(ctx, m, new)
+            ):
+                added_skips = [s for s in added_skips if not _class_switch_off(s)]
             module_skip = pyfacts.PYTEST_MODULE_SKIP
             if module_skip in old.test_skips:
                 added_skips = [s for s in added_skips if not _unconditional_skip_mark(new, s)]

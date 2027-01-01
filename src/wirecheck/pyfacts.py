@@ -2407,6 +2407,44 @@ def pytestmark_skips(body: list[ast.stmt]) -> list[str]:
     return out
 
 
+SWITCHED_OFF = "__test__ = False"
+SKIPPING_SETUPS = ("setup_method", "setup_class", "setUp", "setUpClass")
+
+
+def class_switch_offs(node: ast.ClassDef) -> list[str]:
+    """Ways to skip every test of a class from its own body: `__test__ = False`, or a setup that always skips."""
+    marks = []
+    collected = True
+    setups = SKIPPING_SETUPS if node.bases else SKIPPING_SETUPS[:2]  # `setUp` only runs in a `TestCase`
+    for stmt in node.body:
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            if stmt.value is not None and any(isinstance(t, ast.Name) and t.id == "__test__" for t in targets):
+                collected = not (isinstance(stmt.value, ast.Constant) and stmt.value.value is False)
+        elif (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and stmt.name in setups
+            and (skip := _always_skips(stmt.body))
+        ):
+            marks.append(f"{stmt.name}: {skip}")
+    return marks if collected else [SWITCHED_OFF, *marks]
+
+
+def _always_skips(body: list[ast.stmt]) -> str:
+    """The skip that a function reaches on every run, or "". Only its own top level, where no condition decides."""
+    for stmt in body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            name = dotted(stmt.value.func)
+            if name in ("pytest.skip", "self.skipTest", "cls.skipTest"):
+                return name
+        elif isinstance(stmt, ast.Raise):
+            name = dotted(stmt.exc.func if isinstance(stmt.exc, ast.Call) else stmt.exc)
+            return name if name in ("unittest.SkipTest", "SkipTest", "pytest.skip.Exception") else ""
+        elif not isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Import, ast.ImportFrom)):
+            return ""  # an `if`, a loop, `with`, `try` or `return` may leave before the skip
+    return ""
+
+
 def _module_skip_callee(stmt: ast.stmt) -> str:
     """A direct module-level call with an explicit, unambiguous allow_module_level=True."""
     if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
