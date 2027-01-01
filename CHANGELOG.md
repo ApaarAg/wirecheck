@@ -25,6 +25,7 @@
   cases (#407).
 
 **Catches more**
+- WC101 reports a misspelled name from a standard-library module, such as `from collections import OrderdDict` (#243).
 - WC201 checks the arguments of `super().__init__()` when the class has exactly one base class, in the project (#92).
 - WC201 checks the arguments of other `super().method()` calls the same way (#313).
 - WC201 reports a Flask route whose path and function parameters do not have the same names (#435).

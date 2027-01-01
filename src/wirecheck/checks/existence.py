@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import difflib
 import os
 import re
 import sys
@@ -17,6 +18,7 @@ from ..gitdiff import ChangeSet, decode_source, decode_text
 from ..index import list_files
 from ..model import Finding, HiddenUse, ImportRef, Module, NameUse, Severity
 from ..pyparse import _SUPPRESS_RE, _ignored_rules
+from ..stdlib import module_names
 from . import CheckContext, bound_spec, close_matches, did_you_mean, finding, signature_hint
 
 _BUILTIN_NAMES = set(dir(builtins)) | {
@@ -66,6 +68,34 @@ _NEWER_STDLIB_NAMES = {
     ("typing", "TypeGuard"): ((3, 10), "typing_extensions"),
     ("typing", "ParamSpec"): ((3, 10), "typing_extensions"),
     ("enum", "StrEnum"): ((3, 11), ""),
+}
+
+# Names that only some Python versions have, and that look like a typo of another name in the same
+# module. Found by comparing typeshed with the source of Python 3.11 to 3.14.
+_VERSIONED_STDLIB_NAMES = {
+    "asyncio.coroutines": {"coroutine"},
+    "asyncio.events": {"AbstractEventLoopPolicy"},
+    "base64": {"z85decode", "z85encode"},
+    "calendar": {"Month"},
+    "configparser": {"LegacyInterpolation", "SafeConfigParser"},
+    "ctypes.wintypes": {"HCONV"},
+    "email._header_value_parser": {"MessageIDList", "parse_message_ids"},
+    "genericpath": {"lexists"},
+    "gettext": {"ldgettext", "ldngettext", "lgettext", "lngettext"},
+    "http.server": {"HTTPSServer", "ThreadingHTTPSServer"},
+    "importlib.abc": {"ResourceReader"},
+    "importlib.metadata": {"Deprecated"},
+    "mimetypes": {"guess_file_type"},
+    "multiprocessing.util": {"WARNING"},
+    "opcode": {"hasarg", "hasnargs"},
+    "pydoc": {"get_pager", "pipe_pager", "plain_pager", "tempfile_pager", "tty_pager"},
+    "random": {"binomialvariate"},
+    "socketserver": {"ForkingUnixDatagramServer", "ForkingUnixStreamServer"},
+    "symtable": {"SymbolTableType"},
+    "turtle": {"shape"},
+    "typing": {"TypeAliasType", "TypeIs"},
+    "uuid": {"uuid6", "uuid7", "uuid8"},
+    "webbrowser": {"MacOS"},
 }
 
 # Modules that Python itself removed: (first version without it, what to use instead).
@@ -865,9 +895,51 @@ def unresolved_uvicorn_targets(ctx: CheckContext) -> Iterator[Finding]:
                 yield finding("WC101", Severity.ERROR, mod, node.lineno, message, hint, missing)
 
 
+def unresolved_stdlib_names(ctx: CheckContext) -> Iterator[Finding]:
+    """WC101: `from collections import OrderdDict`, a name the standard-library module does not have.
+
+    A name can also be missing because it belongs to another Python version or system. So only a
+    name that looks like a typo of a real one is reported.
+    """
+    for m in (*ctx.changed_modules(), *ctx.changed_notebooks()):
+        for imp in m.imports:
+            if imp.level or imp.name is None or imp.is_star or imp.name.startswith("_"):
+                continue
+            if imp.in_try or imp.in_main or imp.type_checking or imp.version_checked:
+                continue
+            top = imp.module.split(".")[0]
+            if top not in sys.stdlib_module_names or not ctx.is_new_line(m, imp.line):
+                continue
+            if (
+                ctx.index.is_project_module(imp.module)
+                or ctx.index.exists_near(m.path, top)
+                or ctx.deps.is_declared(top)
+            ):
+                continue  # the project or a dependency may supply a module of this name
+            if (imp.module, imp.name) in _NEWER_STDLIB_NAMES or imp.name in _VERSIONED_STDLIB_NAMES.get(imp.module, ()):
+                continue
+            names = module_names(imp.module)
+            if names is None or imp.name in names:
+                continue
+            public = sorted(name for name in names if not name.startswith("_"))
+            close = difflib.get_close_matches(imp.name, public, n=3, cutoff=0.8)
+            if not close:
+                continue
+            yield finding(
+                "WC101",
+                Severity.ERROR,
+                m,
+                imp.line,
+                f"`{imp.name}` does not exist in the standard-library module `{imp.module}`",
+                f"Did you mean {', '.join(f'`{name}`' for name in close)}?",
+                f"{imp.module}.{imp.name}",
+            )
+
+
 def wc101(ctx: CheckContext) -> Iterator[Finding]:
     # WC101 fits: this is an import-resolution collision, not a third-party dependency issue (WC102).
     yield from unresolved_imports(ctx)
+    yield from unresolved_stdlib_names(ctx)
     yield from unresolved_django_settings_paths(ctx)
     yield from unresolved_script_entries(ctx)
     yield from stdlib_module_shadowing(ctx)

@@ -2400,6 +2400,56 @@ def test_wc101_circular_import_silent_when_one_start_works(repo):
     assert findings_for(repo.check(), "WC101")
 
 
+@pytest.mark.parametrize(
+    ("line", "missing", "module", "real"),
+    [
+        ("from collections import OrderdDict", "OrderdDict", "collections", "OrderedDict"),
+        ("from functools import lru_cach", "lru_cach", "functools", "lru_cache"),
+        ("from json.decoder import JSONDecoderError", "JSONDecoderError", "json.decoder", "JSONDecodeError"),
+        ("def use():\n    from contextlib import contextmanger", "contextmanger", "contextlib", "contextmanager"),
+    ],
+)
+def test_wc101_a_misspelled_standard_library_name(repo, line, missing, module, real):
+    repo.write({"app/use.py": f"{line}\n"})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.severity == "error"
+    assert f.message == f"`{missing}` does not exist in the standard-library module `{module}`"
+    assert f"`{real}`" in f.hint
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "from collections import OrderedDict, abc\nfrom json import decoder\n",
+        "from collections import Frobnicator\n",  # no real name is close: it may be from another version
+        "from collections import _OrderdDict\n",
+        # only other Python versions have these
+        "from uuid import uuid7\nfrom gettext import lgettext\nfrom configparser import SafeConfigParser\n",
+        "from typing import TypeIs\nfrom itertools import batched\n",
+        "from math import sqroot\n",  # written in C
+        "try:\n    from collections import OrderdDict\nexcept ImportError:\n    OrderdDict = dict\n",
+        "import sys\n\nif sys.version_info >= (3, 20):\n    from collections import OrderdDict\n",
+        "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from collections import OrderdDict\n",
+        "from .collections import OrderdDict\n",
+        "from collections import *\n",
+    ],
+)
+def test_wc101_standard_library_near_misses_are_silent(repo, code):
+    repo.write({"app/__init__.py": "", "app/collections.py": "OrderdDict = dict\n", "app/use.py": code})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_a_project_module_with_a_standard_library_name_is_silent(repo):
+    repo.write({"tools/queue.py": "Queu = list\n", "tools/run.py": "from queue import Queu\n"})
+    assert not [f for f in findings_for(repo.check(), "WC101") if f.path == "tools/run.py"]
+
+
+def test_wc101_an_old_misspelled_name_is_not_reported(repo):
+    repo.write({"app/use.py": "from collections import OrderdDict\n"}).commit()
+    repo.write({"app/use.py": "from collections import OrderdDict\n\nX = 1\n"})
+    assert not findings_for(repo.check(), "WC101")
+
+
 def test_wc101_uvicorn_run_missing_target(repo):
     repo.write({"app/main.py": "app = object()\n"}).commit("main")
     repo.write({"app/start.py": 'import uvicorn\n\nuvicorn.run("app.main:ap")\n'})
