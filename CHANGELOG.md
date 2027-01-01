@@ -25,6 +25,8 @@
   cases (#407).
 
 **Catches more**
+- WC105 and WC201 know what a plain project function returns when it has a `->`, so a wrong name on `cart = load_cart()`
+  is found, and also one on `load_cart().totl()` and `Cart().totl()` (#231).
 - WC201 checks the arguments of `super().__init__()` when the class has exactly one base class, in the project (#92).
 - WC201 checks the arguments of other `super().method()` calls the same way (#313).
 - WC201 reports a Flask route whose path and function parameters do not have the same names (#435).

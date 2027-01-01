@@ -70,7 +70,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 68
+_CACHE_SCHEMA = 69
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -634,8 +634,26 @@ class ProjectIndex:
         if type_expr.startswith("@class:"):
             fq = f"{mod.name}.{type_expr[7:]}"
             return fq if self.class_info(fq) else None
+        if type_expr.startswith("@call:"):
+            return self._returned_class(mod, type_expr[6:])
         ref = self.resolve_dotted(mod, type_expr)
         return ref.fq if ref is not None and ref.kind == "class" else None
+
+    def _returned_class(self, mod: Module, function: str) -> str | None:
+        """The project class that the `->` of a plain project function names, or None."""
+        ref = self.resolve_dotted(mod, function)
+        if ref is None or ref.kind != "function":
+            return None
+        owner = self.resolve(ref.module)
+        sym = owner.symbols.get(ref.qual) if owner else None
+        if owner is None or sym is None or not sym.returns or sym.name in self.foreign_attr_stores:
+            return None
+        head = function.split(".")[0]
+        if sum(imp.alias == head for imp in mod.imports) + (head in mod.symbols) > 1:
+            return None  # a fallback for a failed import: either one may be the function that runs
+        if any(patch.target.rsplit(".", 1)[-1] == sym.name for patch in mod.patch_targets):
+            return None  # a test that replaces the function gets what the replacement returns
+        return self.resolve_type(owner, sym.returns)
 
     def super_class(self, mod: Module, name: str) -> str | None:
         """The project class where `super()` starts to look, in a method of class `name` of `mod`.

@@ -156,10 +156,6 @@ def _dotted(node: ast.AST) -> str:
     return ""
 
 
-def _receiver_text(node: ast.AST) -> str:
-    return "super()" if pyfacts.is_super_call(node) else _dotted(node)
-
-
 def _is_log_print(node: ast.Call) -> bool:
     """Whether a print() call targets stdout (file=None or file=sys.stdout)."""
     for keyword in node.keywords:
@@ -483,10 +479,18 @@ class _Collector(ast.NodeVisitor):
                 info = self.mod.classes.get(owner[7:])
                 if info is not None:
                     return info.attr_types.get(node.attr, "")
+        typ = pyfacts.constructor_type(node) or pyfacts.returned_type(node)
+        if typ and typ != "@call:super":
+            return "" if self._hidden_by_a_local(typ) else typ
         # Directly in a method of a top-level class: the classes further in are not indexed.
         if self.func_depth == 1 and len(self.class_stack) == 1 and pyfacts.is_super_call(node):
             return f"@super:{self.class_stack[0]}"
         return ""
+
+    def _hidden_by_a_local(self, typ: str) -> bool:
+        """Whether a function around this place binds the name that `typ` starts with."""
+        head = typ.removeprefix("@call:").split(".")[0]
+        return any(head in env for env in self.envs[1:])
 
     def _shadowed_imports(self) -> set[str]:
         """Names bound locally or reassigned at module level, hiding top-level imports."""
@@ -500,7 +504,7 @@ class _Collector(ast.NodeVisitor):
     def _guarded(self, receiver: ast.expr, attr: str) -> bool:
         if self.attr_error_depth:
             return True
-        key = (_receiver_text(receiver), attr)
+        key = (pyfacts.receiver_text(receiver), attr)
         return any(key in g for g in self.guards)
 
     def _docstring_markers(self, node: ast.AST) -> None:
@@ -591,6 +595,14 @@ class _Collector(ast.NodeVisitor):
                 constant_return=constant,
                 property_value=pyfacts.property_value(node) if self.class_stack else "",
                 call_result=pyfacts.call_result(node),
+                # Of two definitions either may run, and a decorator may return something else.
+                returns=(
+                    pyfacts.annotation_type(node.returns)
+                    if isinstance(node, ast.FunctionDef)
+                    and not (node.decorator_list or self.class_stack or qual in self.mod.symbols)
+                    and not pyfacts.is_generator(node)
+                    else ""
+                ),
                 returns_only_none=(qual not in self.mod.symbols and pyfacts.returns_only_none(node)),
                 is_generator=pyfacts.is_generator(node),
             )
@@ -624,7 +636,10 @@ class _Collector(ast.NodeVisitor):
         self_type = ""
         if self.func_depth == 0 and len(self.class_stack) == 1:
             self_type = f"@class:{self.class_stack[0]}"
-        self.envs.append(pyfacts.local_types(node, node.body, self_type))
+        self.envs.append(pyfacts.local_types(node, node.body, self_type, calls=True))
+        for name, typ in self.envs[-1].items():
+            if typ.startswith("@call:") and self._hidden_by_a_local(typ):
+                self.envs[-1][name] = ""
         self.guards.append(pyfacts.guarded_members(node.body))
         outer_attr_error_depth, self.attr_error_depth = self.attr_error_depth, 0  # the body runs later
         outer_call_error_depth, self.call_error_depth = self.call_error_depth, 0
@@ -1247,7 +1262,7 @@ class _Collector(ast.NodeVisitor):
             typ = self._receiver_type(node.value)
             if typ and not self._guarded(node.value, node.attr):
                 self.mod.member_accesses.append(
-                    MemberAccess(_receiver_text(node.value) or "?", typ, node.attr, node.lineno, value_use=use)
+                    MemberAccess(pyfacts.receiver_text(node.value) or "?", typ, node.attr, node.lineno, value_use=use)
                 )
         elif isinstance(node.ctx, ast.Store) and id(node) not in self._handled and not self.store_error_depth:
             typ = self._receiver_type(node.value)
@@ -1353,13 +1368,15 @@ class _Collector(ast.NodeVisitor):
         site.with_statement = self._with_calls.pop(id(node), "")
         if self.call_error_depth:
             site.expects_error = True
-        if isinstance(func, ast.Attribute) and (typ := self._receiver_type(func.value)):
+        typ = self._receiver_type(func.value) if isinstance(func, ast.Attribute) else ""
+        if isinstance(func, ast.Attribute) and typ:
             self._handled.add(id(func))
             if not self._guarded(func.value, func.attr):
                 self.mod.member_accesses.append(
-                    MemberAccess(_receiver_text(func.value) or "?", typ, func.attr, node.lineno, site)
+                    MemberAccess(pyfacts.receiver_text(func.value) or "?", typ, func.attr, node.lineno, site)
                 )
-        elif isinstance(func, (ast.Name, ast.Attribute)) and (callee := pyfacts.dotted(func)):
+        # What `x = load()` gives may stay unknown, so `x.method()` is also kept as a plain dotted call.
+        if (not typ or typ.startswith("@call:")) and (callee := pyfacts.dotted(func)):
             first = node.args[0] if node.args else None
             arg_type = ""
             if isinstance(first, ast.Name) and callee.endswith("replace"):
@@ -1549,7 +1566,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
     collector = _Collector(mod, pyfacts.shadowed_builtin_names(tree), pyfacts.rebound_names(tree))
     collector.result_uses = pyfacts.result_uses(tree)
     collector.none_uses = pyfacts.none_result_uses(tree)
-    collector.envs.append(pyfacts.local_types(None, tree.body))
+    collector.envs.append(pyfacts.local_types(None, tree.body, calls=True))
     collector.guards.append(pyfacts.guarded_members([n for n in tree.body if not isinstance(n, _SCOPES)]))
     collector._docstring_markers(tree)
     for stmt in tree.body:
@@ -1572,6 +1589,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
     for sym in mod.top_level():
         if sym.kind == "function" and sym.name in (collector.module_rebound | collector.rebound):
             sym.returns_only_none = False
+            sym.returns = ""
     mod.top_bound_lines = dict(collector.module_scope.binds)
     mod.hidden_loads = [
         HiddenUse(use.name, use.line, collector.bound_lines[use.name])

@@ -101,6 +101,7 @@ class Symbol:
     # What a call gives: "coroutine", "async generator", "value" (certainly nothing to await) or "" (unknown).
     call_result: str = ""
     returns_only_none: bool = False
+    returns: str = ""  # the class that the `->` of a plain function names, as written
     is_generator: bool = False  # the body yields and the name is not assigned again
     parameter_lines: dict[str, int] = field(default_factory=dict)
     unread_parameters: list[str] = field(default_factory=list)
@@ -174,7 +175,8 @@ class MemberAccess:
     """`receiver.attr` where the receiver's class is known locally."""
 
     receiver: str  # as written, e.g. "self" or "self.repo" or "user"
-    # Dotted class name as written in this module, "@class:Name" for self, "@super:Name" for `super()` in that class.
+    # Dotted class name as written in this module, "@class:Name" for self, "@super:Name" for `super()` in that class,
+    # "@call:name" for what the function `name` returns.
     type_expr: str
     attr: str
     line: int

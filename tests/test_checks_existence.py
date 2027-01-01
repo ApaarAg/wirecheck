@@ -2428,3 +2428,136 @@ def test_wc101_uvicorn_run_near_misses_stay_silent(repo, code):
     ).commit("main")
     repo.write({"app/start.py": code})
     assert not findings_for(repo.check(), "WC101")
+
+
+# WC105: the return type of a project function --------------------------------------------
+
+
+_STORE = """
+    from __future__ import annotations
+
+    import functools
+    from typing import Optional, Protocol
+
+
+    class Cart:
+        def total(self, currency):
+            return 0
+
+
+    class Loud(Cart):
+        def shout(self):
+            return 1
+
+
+    def load_cart(name=""):
+        return Cart()
+
+
+    def find_cart(name) -> Cart | None: ...
+    def maybe_cart(name) -> Optional["Cart"]: ...
+    def plain_cart() -> Cart: ...
+    async def fetch_cart() -> Cart: ...
+    def each_cart() -> Cart:
+        yield 1
+    def untyped(): ...
+    def either() -> Cart | str: ...
+    @functools.cache
+    def cached() -> Cart: ...
+    @swap
+    def swapped() -> Cart: ...
+    def rebound() -> Cart: ...
+    rebound = swap(rebound)
+    if FAST:
+        def twice() -> Cart: ...
+    else:
+        def twice() -> str: ...
+    def patched() -> Cart: ...
+    class Shop:
+        def make(self) -> Cart: ...
+"""
+
+
+def _use_of_store(repo, body: str, head: str = ""):
+    repo.write({"app/store.py": _STORE}).commit()
+    head = (
+        f"from app import store\nfrom app.store import *\nfrom app.store import Cart, find_cart, plain_cart\n{head}\n"
+    )
+    repo.write({"app/use.py": head + dedent(body)})
+    return repo.check()
+
+
+@pytest.mark.parametrize(
+    "body, receiver",
+    [
+        ("cart = plain_cart()\ncart.totl()\n", "cart"),
+        ("def f():\n    cart = plain_cart()\n    return cart.totl()\n", "cart"),
+        ("def f():\n    cart = store.plain_cart()\n    return cart.totl\n", "cart"),
+        ("def f():\n    cart = find_cart('a')\n    return cart.totl()\n", "cart"),
+        ("def f():\n    cart = store.maybe_cart('a')\n    return cart.totl()\n", "cart"),
+        ("def f():\n    if (cart := plain_cart()):\n        return cart.totl()\n", "cart"),
+        ("def f():\n    return plain_cart().totl()\n", "plain_cart()"),
+        ("def f():\n    return Cart().totl()\n", "Cart()"),
+    ],
+)
+def test_wc105_uses_the_return_type_of_a_project_function(repo, body, receiver):
+    found = findings_for(_use_of_store(repo, body), "WC105")
+    assert [f.message.split("`")[1] for f in found] == [f"{receiver}.totl"]
+    assert all("Cart" in f.message and "`total(currency)`" in f.hint for f in found)
+
+
+def test_wc201_checks_arguments_through_a_return_type(repo):
+    found = findings_for(_use_of_store(repo, "cart = plain_cart()\ncart.total()\n"), "WC201")
+    assert [f.message for f in found] == ["`Cart.total(...)` missing required argument `currency`"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "cart = plain_cart()\ncart.total('EUR')\n",
+        "cart = plain_cart()\ncart.shout()\n",  # a subclass has it
+        "cart = plain_cart()\nif hasattr(cart, 'totl'):\n    cart.totl()\n",
+        "if hasattr(plain_cart(), 'totl'):\n    plain_cart().totl()\n",
+        "cart = plain_cart()\nassert isinstance(cart, Other)\ncart.totl()\n",
+        "plain_cart()._Cart__secret\n",
+        "async def f():\n    cart = store.fetch_cart()\n    cart.totl()\n",
+        "async def f():\n    cart = await store.fetch_cart()\n    cart.totl()\n",
+        "for_each = store.each_cart()\nfor_each.totl()\n",
+        "cart = store.untyped()\ncart.totl()\n",
+        "cart = store.either()\ncart.totl()\n",
+        "cart = store.cached()\ncart.totl()\n",
+        "cart = store.swapped()\ncart.totl()\n",
+        "cart = store.rebound()\ncart.totl()\n",
+        "cart = store.twice()\ncart.totl()\n",
+        "cart = store.Shop().make()\ncart.totl()\n",
+        "cart = store.load_cart()\ncart.totl()\n",
+        "cart = plain_cart()\ncart = other()\ncart.totl()\n",
+        "def f(plain_cart):\n    cart = plain_cart()\n    cart.totl()\n",
+        "def f(plain_cart):\n    plain_cart().totl()\n",
+        "def f(plain_cart):\n    def g():\n        cart = plain_cart()\n        cart.totl()\n    return g\n",
+        "def f():\n    from fast import plain_cart\n    cart = plain_cart()\n    cart.totl()\n",
+        "def f(cart):\n    for plain_cart in cart:\n        x = plain_cart()\n        x.totl()\n",
+        "store.patched = fake\ncart = store.patched()\ncart.totl()\n",
+        "try:\n    from fast import plain_cart\nexcept ImportError:\n    from app.store import plain_cart\n"
+        "cart = plain_cart()\ncart.totl()\n",
+    ],
+)
+def test_wc105_return_type_near_misses_stay_silent(repo, body):
+    assert not findings_for(_use_of_store(repo, body), "WC105")
+
+
+def test_wc105_return_type_of_a_patched_function_is_unknown(repo):
+    repo.write({"app/store.py": _STORE}).commit()
+    test = """
+        from unittest import mock
+
+        from app import store
+
+
+        def test_total():
+            with mock.patch("app.store.plain_cart"):
+                cart = store.plain_cart()
+                cart.assert_not_called()
+    """
+    repo.write({"tests/test_store.py": test})
+    assert not findings_for(repo.check(), "WC105")

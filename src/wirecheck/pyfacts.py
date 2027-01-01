@@ -196,6 +196,13 @@ PYTEST_MODULE_SKIP = "module: pytest.skip"
 SKIP_IN_IF = "if: "  # prefix of a skip in a test body that depends on a condition
 
 
+def receiver_text(node: ast.AST) -> str:
+    """A receiver as a message shows it: `cart`, `self.cart`, `load_cart()`."""
+    if isinstance(node, ast.Call) and (name := dotted(node.func)):
+        return f"{name}()"
+    return dotted(node)
+
+
 def is_super_call(node: ast.AST | None) -> bool:
     """A bare `super()`; the form with arguments may start at any class."""
     return (
@@ -304,19 +311,26 @@ def _agreed(types: list[str]) -> str:
     return types[0] if types and types[0] and all(t == types[0] for t in types) else ""
 
 
-def value_type(value: ast.expr | None, names: dict[str, str]) -> str:
+def returned_type(value: ast.expr) -> str:
+    """`load(...)` or `pkg.load(...)` → "@call:load"/"@call:pkg.load", for `ProjectIndex.resolve_type`."""
+    name = dotted(value.func) if isinstance(value, ast.Call) else ""
+    return f"@call:{name}" if name else ""
+
+
+def value_type(value: ast.expr | None, names: dict[str, str], calls: bool = False) -> str:
     """The class of an assigned value: a class call, a typed name, or `a or B()` / `B() if c else a`.
 
     `names` gives the known types of plain names (e.g. annotated parameters). Branches
     that are the constant `None` are ignored; all other branches must name the same class.
+    `calls` also follows a call of another function, see `returned_type`.
     """
     if isinstance(value, ast.Name):
         return names.get(value.id, "")
     if isinstance(value, ast.BoolOp) and isinstance(value.op, ast.Or):
-        return _agreed([value_type(v, names) for v in value.values if not _is_none(v)])
+        return _agreed([value_type(v, names, calls) for v in value.values if not _is_none(v)])
     if isinstance(value, ast.IfExp):
-        return _agreed([value_type(v, names) for v in (value.body, value.orelse) if not _is_none(v)])
-    return constructor_type(value)
+        return _agreed([value_type(v, names, calls) for v in (value.body, value.orelse) if not _is_none(v)])
+    return constructor_type(value) or (returned_type(value) if calls and value is not None else "")
 
 
 def call_site(node: ast.Call) -> CallSite:
@@ -1519,14 +1533,18 @@ def _collect_self_stores(
                 declared.setdefault(t.attr, set()).add(annotation_type(sub.annotation))
 
 
-def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str = "") -> dict[str, str]:
+def local_types(
+    func: FunctionNode | None, body: list[ast.stmt], self_type: str = "", calls: bool = False
+) -> dict[str, str]:
     """Receiver types for names bound in one scope. "" marks a name whose type is unknown.
 
     A name gets a type only when every binding in the scope agrees: an annotation, or
     an assignment from a class call. Anything else (loops, tuple unpacking, other calls)
-    makes it unknown, so the checks stay silent about it.
+    makes it unknown, so the checks stay silent about it. With `calls`, a call of a plain
+    name gives "@call:name": what it returns is known only once the whole project is read.
     """
     seen: dict[str, set[str]] = {}
+    checked: set[str] = set()  # names tested with `isinstance` or `type`
 
     def bind(name: str, typ: str) -> None:
         seen.setdefault(name, set()).add(typ)
@@ -1547,7 +1565,7 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
     for node in _walk_own(body):
         if isinstance(node, ast.Assign):
             # A bare alias (`x = dep`) stays unknown: `dep` may be rebound before it.
-            typ = "" if isinstance(node.value, ast.Name) else value_type(node.value, param_types)
+            typ = "" if isinstance(node.value, ast.Name) else value_type(node.value, param_types, calls)
             for t in node.targets:
                 if isinstance(t, ast.Name):
                     bind(t.id, typ)
@@ -1566,7 +1584,7 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
                 if isinstance(n, ast.Name):
                     bind(n.id, "")
         elif isinstance(node, ast.NamedExpr):
-            bind(node.target.id, constructor_type(node.value))
+            bind(node.target.id, constructor_type(node.value) or (returned_type(node.value) if calls else ""))
         elif isinstance(node, (ast.AugAssign,)) and isinstance(node.target, ast.Name):
             bind(node.target.id, "")
         elif isinstance(node, ast.ExceptHandler) and node.name:
@@ -1584,6 +1602,12 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
                 bind(n, "")
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             bind(node.name, "")
+        elif isinstance(node, ast.Call) and dotted(node.func) in ("isinstance", "type") and node.args:
+            checked.add(dotted(node.args[0]))
+    for name in checked & seen.keys():
+        # The `->` may name a base class, and here the code finds out which class it really is.
+        if any(typ.startswith("@call:") for typ in seen[name]):
+            bind(name, "")
     return {name: (next(iter(types)) if len(types) == 1 else "") for name, types in seen.items()}
 
 
@@ -1843,10 +1867,9 @@ def guarded_members(nodes: list[ast.stmt]) -> set[tuple[str, str]]:
                 continue
             if node.func.id == "hasattr" or (node.func.id == "getattr" and len(node.args) >= 3):
                 attr = node.args[1]
-                if isinstance(attr, ast.Constant) and isinstance(attr.value, str):
-                    receiver = "super()" if is_super_call(node.args[0]) else dotted(node.args[0])
-                    if receiver:
-                        out.add((receiver, attr.value))
+                receiver = receiver_text(node.args[0])
+                if receiver and isinstance(attr, ast.Constant) and isinstance(attr.value, str):
+                    out.add((receiver, attr.value))
     return out
 
 

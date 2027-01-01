@@ -1527,7 +1527,8 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
 
         reported: set[tuple[str, str]] = set()
         for acc in m.member_accesses:
-            if not ctx.is_new_line(m, acc.line) or acc.attr.startswith("__"):
+            # `_Cart__secret` is how `__secret` of `Cart` is read from outside.
+            if not ctx.is_new_line(m, acc.line) or acc.attr.startswith("__") or re.match(r"_\w+?__\w", acc.attr):
                 continue
             after_super = acc.type_expr.startswith("@super:")
             cls = idx.super_class(m, acc.type_expr[7:]) if after_super else idx.resolve_type(m, acc.type_expr)
