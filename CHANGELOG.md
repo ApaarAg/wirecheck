@@ -13,6 +13,8 @@
   is (#236).
 - WC202 reports an old `with` or `async with` on a function or method that lost `@contextmanager` or
   `@asynccontextmanager` and still yields (#327).
+- WC203 reports an entry point in `pyproject.toml` whose function the change removes or renames, such as
+  `shop = "app.cli:main"` after `main` is deleted (#95).
 - WC403 warns when a new test has the name of another test in the same module or class, so only one of them runs (#107).
 
 **Fewer false alarms**

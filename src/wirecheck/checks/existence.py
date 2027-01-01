@@ -536,7 +536,7 @@ def _script_entries(text: str) -> dict[tuple[str, str], str]:
     return entries
 
 
-def _script_entry_line(lines: list[str], entry: tuple[str, str], value: str) -> int:
+def _script_entry_line(lines: list[str], entry: tuple[str, str], value: str, read=_script_entries) -> int:
     """Locate a simple entry in its table, not another entry with the same value."""
     header = ""
     for number, raw in enumerate(lines, 1):
@@ -546,7 +546,7 @@ def _script_entry_line(lines: list[str], entry: tuple[str, str], value: str) -> 
         if "=" not in raw or stripped.startswith("#") or (value not in raw and "\\" not in raw):
             continue
         try:
-            if _script_entries(f"{header}\n{raw}").get(entry) == value:
+            if read(f"{header}\n{raw}").get(entry) == value:
                 return number
         except tomllib.TOMLDecodeError:
             continue
