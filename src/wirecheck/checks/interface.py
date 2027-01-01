@@ -14,8 +14,8 @@ from itertools import chain
 from pathlib import PurePosixPath
 
 from .. import gitdiff
-from ..index import _DICT_BASES, _NON_SYMBOL_EXTS, ProjectIndex, Ref, _signature_trusted
-from ..model import CallSite, Finding, ImportRef, MemberAccess, Module, ParamSpec, Severity, Symbol
+from ..index import _DICT_BASES, _NON_SYMBOL_EXTS, _TUPLE_BASES, ProjectIndex, Ref, _signature_trusted
+from ..model import CallSite, ClassInfo, Finding, ImportRef, MemberAccess, Module, ParamSpec, Severity, Symbol
 from ..pyfacts import _expects_raise, _walk_own, annotation_type, dotted, local_types, normalise_data_path
 from ..pyparse import _SUPPRESS_RE, _dotted, _ignored_rules
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
@@ -166,6 +166,9 @@ def _super_init_target(idx: ProjectIndex, m: Module, acc: MemberAccess) -> Targe
         return None
     mod, info = idx.class_info(base)  # type: ignore[misc]
     target = _class_target(idx, Ref("class", base, mod.name, info.name))
+    bases = [b for fq in (base, *_ancestors(idx, base)) for b in idx.class_bases(fq)]
+    if target is not None and target.mode == "fields" and any(b is not None and b.fq in _TUPLE_BASES for b in bases):
+        return None  # `__new__` takes the fields of a named tuple; its `__init__` is that of `object`
     return replace(target, label=f"{target.label}.__init__") if target is not None else None
 
 
@@ -199,6 +202,10 @@ def bind_problem(target: Target, call: CallSite, spec: ParamSpec | None = None) 
             return f"has no field `{unknown[0]}`"
         if target.mode == "fields" and call.nargs > len(spec.positional):
             return f"takes at most {len(spec.positional)} positional argument(s) but {call.nargs} were given"
+        passed = {*spec.positional[: call.nargs], *call.kwnames}
+        for name in [*spec.positional[: spec.n_required], *spec.kwonly_required]:
+            if name not in passed:
+                return f"missing required argument `{name}`"
         return None
     return spec.bind_error(call.nargs, call.kwnames, skip_first=target.skip_first)
 
@@ -777,6 +784,29 @@ def _changed_signatures(ctx: CheckContext) -> dict[str, tuple[ParamSpec, Symbol,
     return out
 
 
+def _changed_fields(ctx: CheckContext) -> dict[str, tuple[ParamSpec, Symbol, str]]:
+    """The same for a class whose fields are its parameters, when its fields or those of a base class changed."""
+    idx = ctx.index
+    old: dict[str, tuple[Module, ClassInfo]] = {}
+    for m in ctx.changed_modules():
+        base = ctx.base_modules.get(m.path)
+        if base is None or base.parse_error:
+            continue
+        for name, info in m.classes.items():
+            before = base.classes.get(name)
+            # With other base classes, the old fields cannot be read from the project as it is now.
+            if before is not None and before.bases == info.bases and info.dataclass_like and before.dataclass_like:
+                old[f"{m.name}.{name}"] = (base, before)
+    out: dict[str, tuple[ParamSpec, Symbol, str]] = {}
+    for fq in {*old, *(child for changed in old for child in idx.descendants(changed))}:
+        mod, info = idx.class_info(fq)  # type: ignore[misc]
+        was, now = idx.constructor_spec(fq, old=old), idx.constructor_spec(fq)
+        sym = mod.symbols.get(info.name)
+        if sym is not None and was is not None and now is not None and was[1] == now[1] == "fields" and was != now:
+            out[fq] = (was[0], sym, "")
+    return out
+
+
 def _changed_properties(ctx: CheckContext) -> dict[str, tuple[Symbol, ParamSpec | None, str]]:
     """Only methods converted into a known non-callable property."""
     changed: dict[str, tuple[Symbol, ParamSpec | None, str]] = {}
@@ -1334,7 +1364,7 @@ def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
     yield from _async_callers(ctx)
     yield from _lost_context_manager_uses(ctx)
     yield from _broken_abstract_constructors(ctx)
-    changed = _changed_signatures(ctx)
+    changed = {**_changed_signatures(ctx), **_changed_fields(ctx)}
     if not changed:
         return
     wanted = {fq.rsplit(".", 1)[-1] for fq in changed} | {
@@ -1356,7 +1386,7 @@ def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
             if new_problem is None:
                 # The call still fits. Unless its arguments were edited too, it may now mean something else.
                 edited = any(ctx.is_new_line(m, n) for n in range(call.line + 1, call.end_line + 1))
-                if not edited and (moved := _swapped_arguments(target, call, old_spec)):
+                if not edited and target.mode == "call" and (moved := _swapped_arguments(target, call, old_spec)):
                     yield _swap_finding(m, call, target, moved, new_sym)
                 continue
             yield finding(

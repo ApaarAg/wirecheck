@@ -16,6 +16,7 @@ import json
 import os
 import re
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass, field, is_dataclass
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
@@ -41,6 +42,7 @@ from .model import (
     Symbol,
     TypedAttr,
 )
+from .pyfacts import DATACLASS_DECORATORS
 from .pyparse import parse_module
 
 _CONFIG_SUFFIXES = {
@@ -70,7 +72,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 68
+_CACHE_SCHEMA = 69
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -819,14 +821,20 @@ class ProjectIndex:
             return None
         return owner, spec, info.method_kinds.get(name, "instance"), sym
 
-    def constructor_spec(self, class_fq: str, _seen: frozenset[str] = frozenset()) -> tuple[ParamSpec, str] | None:
+    def constructor_spec(
+        self,
+        class_fq: str,
+        _seen: frozenset[str] = frozenset(),
+        old: Mapping[str, tuple[Module, ClassInfo]] | None = None,
+    ) -> tuple[ParamSpec, str] | None:
         """Parameters accepted by `Class(...)`, and how to bind them; None when unknowable.
 
-        Returns (spec, mode) where mode is "init" (bind skipping self), "fields" (only reject
-        unknown keywords and surplus positionals), "dict" (a TypedDict: only reject unknown
-        keywords) or "none" (takes no arguments).
+        Returns (spec, mode) where mode is "init" (bind skipping self), "fields" (reject unknown
+        keywords, surplus positionals and missing required fields), "dict" (a TypedDict: only
+        reject unknown keywords) or "none" (takes no arguments). `old` has the classes to read
+        as they were before the change.
         """
-        entry = self.class_info(class_fq)
+        entry = (old or {}).get(class_fq) or self.class_info(class_fq)
         if entry is None or class_fq in _seen:
             return None
         mod, info = entry
@@ -851,7 +859,7 @@ class ProjectIndex:
                 if b.kind == "builtin" and b.fq in _DICT_BASES:
                     mode = "dict"  # a TypedDict also takes a mapping positionally
                 if b.kind == "class":
-                    parent = self.constructor_spec(b.fq, _seen | {class_fq})
+                    parent = self.constructor_spec(b.fq, _seen | {class_fq}, old)
                     if parent is None or parent[1] not in ("fields", "dict"):
                         return None
                     if parent[1] == "dict":
@@ -870,15 +878,58 @@ class ProjectIndex:
                 (kwonly if is_kw else positional).append(name)
             if info.kw_only_unknown:  # counting every field as positional is still an upper bound
                 positional, kwonly = positional + kwonly, []
-            return ParamSpec(positional=positional, n_required=0, kwonly=kwonly), mode
+            required = set(self._required_fields(class_fq, old or {}).values()) if mode == "fields" else set()
+            # Only the leading run: a field after one that may have a default is not certain either.
+            n_required = next((i for i, name in enumerate(positional) if name not in required), len(positional))
+            kwonly_required = [name for name in kwonly if name in required]
+            return ParamSpec(positional, n_required, kwonly=kwonly, kwonly_required=kwonly_required), mode
         for b in bases:
             if b is None or b.kind == "builtin":
                 return None
-            parent = self.constructor_spec(b.fq, _seen | {class_fq})
+            parent = self.constructor_spec(b.fq, _seen | {class_fq}, old)
             if parent is None:
                 return None
             return parent
         return ParamSpec(), "none"
+
+    def _required_fields(
+        self, class_fq: str, old: Mapping[str, tuple[Module, ClassInfo]], _seen: frozenset[str] = frozenset()
+    ) -> dict[str, str]:
+        """Field -> `__init__` name, for the fields that certainly have no default. Empty when in doubt."""
+        entry = old.get(class_fq) or self.class_info(class_fq)
+        if entry is None or class_fq in _seen or {"__init__", "__new__", "__defaults__"} & self.foreign_attr_stores:
+            return {}
+        mod, info = entry
+        parents = [b for b in self.class_bases(class_fq) if b is not None and b.kind == "class"]
+        if len(parents) > 1 or info.kw_only_unknown or not _stdlib_or_attrs_dataclass(mod, info):
+            return {}
+        out: dict[str, str] = {}
+        inherited: set[str] = set()  # names a base class may hold a value for, which becomes the field's default
+        if parents:
+            out = self._required_fields(parents[0].fq, old, _seen | {class_fq})
+            inherited = self.class_members(parents[0].fq) - set(out)
+            out = {f: name for f, name in out.items() if f not in info.own_members()}
+        if info.dataclass_like:
+            out.update({f: info.init_names.get(f, f) for f in info.required if f not in inherited})
+        return out
+
+
+_DATACLASS_MODULES = {"dataclasses", "attr", "attrs", "pydantic.dataclasses", "typing", "typing_extensions"}
+
+
+def _stdlib_or_attrs_dataclass(mod: Module, info: ClassInfo) -> bool:
+    """Whether `@dataclass`, `NamedTuple` and `field` are the real ones, and the class is defined only once."""
+    if any(imp.alias == info.name for imp in mod.imports):
+        return False  # a fallback for a failed import
+    used = {"field"} if "field" in mod.top_bound else set()
+    if info.dataclass_like:
+        used |= {d.split(".")[0] for d in info.decorators if d in DATACLASS_DECORATORS}
+        used |= {b.split(".")[0] for b in info.bases if b in _TUPLE_BASES}
+    for name in used:
+        modules = {imp.module for imp in mod.imports if imp.alias == name}
+        if name in mod.symbols or not modules or not modules <= _DATACLASS_MODULES | {"pydantic"}:
+            return False
+    return True
 
 
 _CONTEXTLIB_DECORATORS = frozenset({"contextmanager", "asynccontextmanager"})

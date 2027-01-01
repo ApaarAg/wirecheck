@@ -131,6 +131,7 @@ class ClassInfo:
     init_names: dict[str, str] = field(default_factory=dict)  # field -> `__init__` name when it differs ("" = unknown)
     kw_only: list[str] = field(default_factory=list)  # fields that are keyword-only in `__init__`
     kw_only_unknown: bool = False  # some field may be keyword-only in a way we cannot tell
+    required: list[str] = field(default_factory=list)  # fields that certainly have no default in this class body
     attr_types: dict[str, str] = field(default_factory=dict)  # attribute -> dotted type as written
     dynamic: bool = False  # __getattr__, setattr(self, ...), metaclass, unknown decorator...
     dataclass_like: bool = False

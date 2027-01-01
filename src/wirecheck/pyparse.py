@@ -546,6 +546,8 @@ class _Collector(ast.NodeVisitor):
         self._scope_bind(name, line, imported)
         if self._at_top:
             self.mod.top_bound.add(name)
+            if name in self.mod.classes:
+                self.mod.classes[name].required = []  # `Point = partial(Point, y=0)`: no longer that class
 
     def _bind_params(self, args: ast.arguments, line: int) -> None:
         for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
@@ -685,7 +687,10 @@ class _Collector(ast.NodeVisitor):
                 bases=[_dotted(b) for b in node.bases] + [_dotted(k.value) for k in node.keywords],
                 has_docstring=_has_docstring(node),
             )
-            self.mod.classes[node.name] = pyfacts.class_info(node)
+            info = pyfacts.class_info(node)
+            if node.name in self.mod.classes:
+                info.required = []  # two definitions, such as in `if` and `else`: either may be the one that runs
+            self.mod.classes[node.name] = info
         self._docstring_markers(node)
         for deco in node.decorator_list:
             self.visit(deco)

@@ -684,9 +684,9 @@ ATTRS_MODELS = """
     "call, problem, hint",
     [
         ('Conn(_host="db")', "has no field `_host`", "Did you mean `host`?"),
-        ('Old(_host="db")', "has no field `_host`", "Old(host=..., port=...)"),
+        ('Old(_host="db")', "has no field `_host`", "Old(host, port=...)"),
         ('Old(host="db", prot=1)', "has no field `prot`", "Did you mean `port`?"),
-        ('Aliased(host="db")', "has no field `host`", "Aliased(address=...)"),
+        ('Aliased(host="db")', "has no field `host`", "Aliased(address)"),
         ('Plain(host="db")', "has no field `host`", "Did you mean `_host`?"),
     ],
 )
@@ -757,11 +757,11 @@ INIT_FALSE_MODELS = """
 @pytest.mark.parametrize(
     "call, problem, hint",
     [
-        ('User("a", hidden=4)', "has no field `hidden`", "User(name=..., *, age=...)"),
-        ('User("a", agee=3)', "has no field `agee`", "User(name=..., *, age=...)"),
-        ('Dotted("a", hidden=4)', "has no field `hidden`", "Dotted(name=...)"),
-        ('Conn("db", cache={})', "has no field `cache`", "Conn(host=...)"),
-        ('Old("db", cache={})', "has no field `cache`", "Old(host=...)"),
+        ('User("a", hidden=4)', "has no field `hidden`", "User(name, *, age=...)"),
+        ('User("a", agee=3)', "has no field `agee`", "User(name, *, age=...)"),
+        ('Dotted("a", hidden=4)', "has no field `hidden`", "Dotted(name)"),
+        ('Conn("db", cache={})', "has no field `cache`", "Conn(host)"),
+        ('Old("db", cache={})', "has no field `cache`", "Old(host)"),
     ],
 )
 def test_wc201_init_false_and_kw_only(tmp_path, call, problem, hint):
@@ -844,11 +844,11 @@ POSITIONAL_NAMES = "Pt, User, Opts, Child, Conn, Strict, Maybe, Cfg"
 @pytest.mark.parametrize(
     "call, problem, hint",
     [
-        ("Pt(1, 2, 3)", "takes at most 2 positional argument(s) but 3 were given", "Pt(x=..., y=...)"),
-        ('User("a", "n", 3)', "takes at most 2 positional", "User(name=..., nick=..., *, age=...)"),
+        ("Pt(1, 2, 3)", "takes at most 2 positional argument(s) but 3 were given", "Pt(x, y=...)"),
+        ('User("a", "n", 3)', "takes at most 2 positional", "User(name, nick=..., *, age=...)"),
         ("Opts(1, True)", "takes at most 1 positional", "Opts(level=..., *, verbose=...)"),
-        ('Child("a", "n", "e", 4)', "takes at most 3 positional", "Child(name=..., nick=..., email=..., *, age=...)"),
-        ('Conn("db", 80)', "takes at most 1 positional", "Conn(host=..., *, port=...)"),
+        ('Child("a", "n", "e", 4)', "takes at most 3 positional", "Child(name, nick=..., email=..., *, age=...)"),
+        ('Conn("db", 80)', "takes at most 1 positional", "Conn(host, *, port=...)"),
     ],
 )
 def test_wc201_surplus_positionals(tmp_path, call, problem, hint):
@@ -2866,3 +2866,204 @@ def test_wc201_typed_dict_unrelated_get_or_update_still_reports(tmp_path, guard)
     repo = Repo(tmp_path).write({"app/__init__.py": "", "app/movies.py": code})
     (f,) = findings_for(repo.check(), "WC201")
     assert (f.line, f.message) == (10, "`Movie` has no key `titel`")
+
+
+# WC201/WC202: required fields of a dataclass, attrs class or NamedTuple ----------------
+
+
+def _fields_repo(tmp_path, source: str, call: str) -> Repo:
+    repo = Repo(tmp_path)
+    repo.write({"app/__init__.py": "", "app/shapes.py": dedent(source), "app/use.py": "from app.shapes import *\n"})
+    repo.commit()
+    repo.write({"app/use.py": f"from app import shapes\n\n\ndef make():\n    return shapes.{call}\n"})
+    return repo
+
+
+_SHAPES = """
+    import typing
+    from dataclasses import KW_ONLY, InitVar, dataclass, field
+    from typing import ClassVar, NamedTuple
+
+    @dataclass
+    class Point:
+        x: int
+        y: int = field(repr=False)
+        label: str = ""
+        tags: list = field(default_factory=list)
+        area: int = field(init=False)
+        count: ClassVar[int]
+        total: "ClassVar[int]"
+        seen: typing.ClassVar[int] = 0
+
+    @dataclass
+    class Point3(Point):
+        z: int = 0
+
+    @dataclass(frozen=True, slots=True)
+    class Event:
+        name: str
+        _: KW_ONLY
+        at: int
+        note: str = ""
+
+    @dataclass
+    class Seeded:
+        seed: InitVar[int]
+
+    class Pair(NamedTuple):
+        a: int
+        b: int
+        c: int = 0
+
+    class Named(Pair):
+        pass
+"""
+
+
+@pytest.mark.parametrize(
+    "call, problem",
+    [
+        ("Point(1)", "`Point(...)` missing required argument `y`"),
+        ("Point()", "`Point(...)` missing required argument `x`"),
+        ("Point(y=2)", "`Point(...)` missing required argument `x`"),
+        ("Point3(1, z=3)", "`Point3(...)` missing required argument `y`"),
+        ("Event('a')", "`Event(...)` missing required argument `at`"),
+        ("Seeded()", "`Seeded(...)` missing required argument `seed`"),
+        ("Pair(1)", "`Pair(...)` missing required argument `b`"),
+        ("Named(1, c=3)", "`Named(...)` missing required argument `b`"),
+    ],
+)
+def test_wc201_missing_fields(tmp_path, call, problem):
+    (found,) = findings_for(_fields_repo(tmp_path, _SHAPES, call).check(), "WC201")
+    assert found.message == problem
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "Point(1, 2)",
+        "Point(1, y=2)",
+        "Point(x=1, y=2)",
+        "Point(*pair)",
+        "Point(**data)",
+        "Point3(1, 2)",
+        "Event('a', at=1)",
+        "Seeded(1)",
+        "Pair(1, 2)",
+        "Pair(b=1, a=2)",
+        "Named(1, 2)",
+    ],
+)
+def test_wc201_all_required_fields_are_passed(tmp_path, call):
+    assert not findings_for(_fields_repo(tmp_path, _SHAPES, call).check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from dataclasses import dataclass\n@dataclass(init=False)\nclass C:\n    x: int\n",
+        "from dataclasses import KW_ONLY as KW, dataclass\n@dataclass\nclass C:\n    _: KW\n    x: int = 1\n",
+        "from dataclasses import dataclass\n@dataclass(**OPTIONS)\nclass C:\n    x: int\n",
+        "from flax.struct import dataclass\n@dataclass\nclass C:\n    x: int\n",
+        "from app.fields import field\nfrom dataclasses import dataclass\n@dataclass\nclass C:\n    x: int = field()\n",
+        "from dataclasses import dataclass\n@dataclass\nclass C:\n    x: int = with_default()\n",
+        "from dataclasses import dataclass, field\n@dataclass\nclass C:\n    x: int = field(**OPTIONS)\n",
+        "from dataclasses import dataclass\n@dataclass\nclass C:\n    x: int\n    x = 1\n",
+        "from dataclasses import dataclass\n@dataclass\nclass C:\n    x: int\n    @property\n    def x(self): return 1\n",
+        "from dataclasses import dataclass\nclass A:\n    x = 1\n@dataclass\nclass C(A):\n    x: int\n",
+        "from dataclasses import dataclass\n@dataclass\nclass A:\n    x: int = 1\n@dataclass\nclass C(A):\n    x: int\n",
+        "from dataclasses import dataclass, field\n@dataclass\nclass A:\n    x: int\n"
+        "@dataclass\nclass C(A):\n    x: int = field(init=False, default=1)\n",
+        "from dataclasses import dataclass\n@dataclass\nclass A:\n    x: int\n@dataclass\nclass C(A):\n    x: int = 1\n",
+        "from other import Base\nfrom dataclasses import dataclass\n@dataclass\nclass C(Base):\n    x: int\n",
+        "from other import register\nfrom dataclasses import dataclass\n@register\n@dataclass\nclass C:\n    x: int\n",
+        "from dataclasses import dataclass\n@dataclass\nclass C:\n    x: int\nC.__init__ = lambda self: None\n",
+        "from typing import NamedTuple\nclass C(NamedTuple):\n    x: int\nC.__new__.__defaults__ = (1,)\n",
+        "from typing import TypedDict\nclass C(TypedDict):\n    x: int\n",
+        "from dataclasses import dataclass\nif OLD:\n    @dataclass\n    class C:\n        x: int = 1\n"
+        "else:\n    @dataclass\n    class C:\n        x: int\n",
+        "from dataclasses import dataclass\ntry:\n    from fast import C\nexcept ImportError:\n"
+        "    @dataclass\n    class C:\n        x: int\n",
+        "from dataclasses import dataclass\nfrom functools import partial\n@dataclass\nclass C:\n    x: int\n"
+        "C = partial(C, x=1)\n",
+        "import attr\n@attr.s\nclass C:\n    x: int\n",
+        "import attr\n@attr.s\nclass C:\n    x = attr.ib(0)\n",
+        "import attr\n@attr.s\nclass C:\n    x = attr.ib()\n    @x.default\n    def _x(self): return 1\n",
+        "import attrs\n@attrs.define\nclass C:\n    x: int = attrs.field(factory=int)\n",
+        "import attrs\n@attrs.define\nclass C:\n    x: int\n    y = attrs.field(default=1)\n",
+        "import attrs\n@attrs.define(field_transformer=optional)\nclass C:\n    x: int\n",
+    ],
+)
+def test_wc201_field_that_may_have_a_default_is_silent(tmp_path, source):
+    assert not findings_for(_fields_repo(tmp_path, source, "C()").check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import attr\n@attr.s\nclass C:\n    _x = attr.ib()\n",
+        "import attr\n@attr.s(auto_attribs=True)\nclass C:\n    _x: int\n",
+        "from attrs import define, field\n@define\nclass C:\n    _x: int = field(repr=False)\n",
+        "import attrs\n@attrs.frozen\nclass C:\n    _x: int\n",
+    ],
+)
+def test_wc201_missing_attrs_field_is_named_after_its_parameter(tmp_path, source):
+    (found,) = findings_for(_fields_repo(tmp_path, source, "C()").check(), "WC201")
+    assert found.message == "`C(...)` missing required argument `x`"
+
+
+def test_wc201_super_init_of_a_dataclass_and_of_a_named_tuple(tmp_path):
+    repo = _fields_repo(tmp_path, _SHAPES, "Point(1, 2)")
+    child = "\n\nclass {0}Child(shapes.{0}):\n    def __init__(self):\n        super().__init__()\n"
+    repo.write({"app/use.py": "from app import shapes\n" + child.format("Point") + child.format("Pair")})
+    (found,) = findings_for(repo.check(), "WC201")
+    assert found.message == "`Point.__init__(...)` missing required argument `x`"
+
+
+_ORDER = """
+    from dataclasses import dataclass, field
+
+    @dataclass
+    class Order:
+        sku: str
+        qty: int = 1
+
+    @dataclass
+    class Gift(Order):
+        note: str = ""
+"""
+
+
+@pytest.mark.parametrize(
+    "old, new, labels",
+    [
+        ("sku: str", "sku: str\n        buyer: str", ["Order", "Gift"]),
+        ("qty: int = 1", "qty: int", []),  # every old call passes it
+        ("sku: str", "sku: str\n        buyer: str = ''", []),
+        ("sku: str", "sku: str\n        buyer: str = field(init=False)", []),
+        ("sku: str", "name: str", ["Order", "Gift"]),
+    ],
+)
+def test_wc202_field_added_without_a_default(tmp_path, old, new, labels):
+    repo = Repo(tmp_path)
+    repo.write(
+        {
+            "app/__init__.py": "",
+            "app/orders.py": dedent(_ORDER),
+            "app/use.py": "from app.orders import Gift, Order\n\na = Order(sku='a', qty=2)\nb = Gift(sku='a', qty=1)\n",
+        }
+    )
+    repo.commit()
+    repo.write({"app/orders.py": dedent(_ORDER.replace(old, new, 1))})
+    found = findings_for(repo.check(), "WC202")
+    assert [f.message.split("`")[1] for f in found] == labels
+    assert all(f.path == "app/use.py" for f in found)
+
+
+def test_wc202_reordered_fields_and_broken_old_calls_are_silent(tmp_path):
+    repo = Repo(tmp_path)
+    source = "from dataclasses import dataclass\n\n\n@dataclass\nclass P:\n    a: int\n    b: int\n"
+    repo.write({"app/__init__.py": "", "app/p.py": source, "app/use.py": "from app.p import P\n\nP(1)\nP(1, 2)\n"})
+    repo.commit()
+    repo.write({"app/p.py": source.replace("    a: int\n    b: int\n", "    b: int\n    a: int\n")})
+    assert not findings_for(repo.check(), "WC202")

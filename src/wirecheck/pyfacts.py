@@ -37,6 +37,12 @@ DATACLASS_DECORATORS = {
 ATTRS_DECORATORS = DATACLASS_DECORATORS - {"dataclass", "dataclasses.dataclass", "pydantic.dataclasses.dataclass"}
 ATTRS_FIELD_CALLS = {"attr.ib", "attr.attrib", "attr.field", "attrs.field", "field"}
 DATACLASS_FIELD_CALLS = {"field", "dataclasses.field"}
+# Decorator options that change neither which fields there are nor which of them a call must pass.
+_PLAIN_DATACLASS_OPTIONS = {
+    *("repr", "eq", "order", "unsafe_hash", "frozen", "match_args", "kw_only", "slots", "weakref_slot"),
+    *("hash", "cmp", "str", "auto_exc", "auto_detect", "cache_hash", "collect_by_mro", "on_setattr"),
+    "getstate_setstate",
+}
 KW_ONLY_MARKERS = {"KW_ONLY", "dataclasses.KW_ONLY"}
 TUPLE_LIKE_BASES = {"NamedTuple", "typing.NamedTuple", "TypedDict", "typing.TypedDict", "typing_extensions.TypedDict"}
 # Class decorators that do not add attributes we cannot see.
@@ -1396,7 +1402,81 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
     if "__getattr__" in info.methods or "__getattribute__" in info.methods:
         info.dynamic = True
     info.attr_types = attribute_types(declared, candidates)
+    if info.dataclass_like:
+        info.required = _required_fields(node, info, is_attrs)
     return info
+
+
+def _required_fields(node: ast.ClassDef, info: ClassInfo, is_attrs: bool) -> list[str]:
+    """Fields a call must pass, as far as this class body tells. A field that may have a default is left out."""
+    calls = ATTRS_FIELD_CALLS if is_attrs else DATACLASS_FIELD_CALLS
+    auto_attribs: bool | None = None
+    for d in node.decorator_list:
+        if dotted(d.func if isinstance(d, ast.Call) else d) not in DATACLASS_DECORATORS:
+            continue
+        for k in d.keywords if isinstance(d, ast.Call) else []:
+            literal = k.value.value if isinstance(k.value, ast.Constant) else None
+            if k.arg == "auto_attribs" and isinstance(literal, bool):
+                auto_attribs = literal
+            elif k.arg not in _PLAIN_DATACLASS_OPTIONS and not (k.arg == "init" and literal is True):
+                return []  # `init=False`, `these=`, `field_transformer=`, `**options`, ...
+    bare: dict[str, bool] = {}  # field -> declared as `x: int`, without a value
+    bound: set[str] = set()  # names the class body also sets in another way, which gives the field a default
+    unannotated = False
+    for stmt in node.body:
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            name = stmt.target.id
+            marker = name == "_" or any(  # `_: KW_ONLY`, whatever `KW_ONLY` is imported as
+                isinstance(n, (ast.Name, ast.Attribute, ast.Constant))
+                and re.search(r"ClassVar|KW_ONLY", dotted(n) or str(getattr(n, "value", "")))
+                for n in ast.walk(stmt.annotation)
+            )
+            if marker or not (stmt.value is None or _no_default(stmt.value, calls)):
+                bound.add(name)
+            else:
+                bare[name] = stmt.value is None
+        elif (
+            is_attrs
+            and isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and _no_default(stmt.value, calls)
+        ):
+            unannotated = True
+            bare[stmt.targets[0].id] = False
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            bound.add(stmt.name)
+            bound.update(  # attrs: `@x.default`
+                d.removesuffix(".default") for d in map(dotted, stmt.decorator_list) if d.endswith(".default")
+            )
+        elif isinstance(stmt, ast.ClassDef):
+            bound.add(stmt.name)
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            bound.update((a.asname or a.name).split(".")[0] for a in stmt.names)
+        else:
+            stored = {n.id for n in ast.walk(stmt) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+            unannotated = unannotated or (
+                is_attrs and isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call)
+            )
+            bound |= stored
+    if is_attrs and auto_attribs is None:
+        # `attr.s` makes a field only of `attr.ib()`; `define` does the same once one of them has no annotation.
+        auto_attribs = not unannotated and not {"attr.s", "attr.attrs"} & set(info.decorators)
+    return [
+        f
+        for f in dict.fromkeys(info.fields)
+        if f in bare and f not in bound and not (is_attrs and bare[f] and not auto_attribs)
+    ]
+
+
+def _no_default(value: ast.expr, calls: set[str]) -> bool:
+    """`field(...)` that certainly gives no default. Any other value is a default, or may return one."""
+    return (
+        isinstance(value, ast.Call)
+        and dotted(value.func) in calls
+        and not value.args
+        and not any(k.arg in (None, "default", "default_factory", "factory") for k in value.keywords)
+    )
 
 
 def _flag(value: ast.expr | None, calls: set[str], flag: str, default: bool | None) -> bool | None:
