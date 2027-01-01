@@ -18,6 +18,8 @@
 **Fewer false alarms**
 - The claim check and `wirecheck trust` read the test runs of a Claude Code subagent from its own log (#381). They count
   only when nothing else could have changed the files meanwhile; otherwise the answer stays `unknown`.
+- WC101 and WC103 leave a submodule alone that git ignores, such as `from app import thing_pb2` with `*_pb2.py` in
+  `.gitignore` (#85).
 - WC103 knows that `from app import Net` gives a class when `app/__init__.py` imports it from `Net.py` (#279).
 - WC103 leaves an attribute alone that `hasattr`, `except AttributeError` or `pytest.raises(AttributeError)` guards, and
   one that another copy of the module defines, such as a file next to a script (#279).
