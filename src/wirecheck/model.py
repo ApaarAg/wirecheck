@@ -327,6 +327,7 @@ class Module:
     member_stores: list[MemberAccess] = field(default_factory=list)  # `receiver.attr = ...`, `+=` included
     markers: list[Marker] = field(default_factory=list)
     foreign_attr_stores: set[str] = field(default_factory=set)  # `obj.x = ...` where obj is not self/cls
+    setattr_receivers: set[str] = field(default_factory=set)  # `Cart` in `setattr(Cart, name, value)`
     nameerror_guarded: set[tuple[str, int]] = field(
         default_factory=set
     )  # (name, line) refs guarded by except NameError

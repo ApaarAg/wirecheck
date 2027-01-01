@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import abc
 import ast
 import builtins
+import enum
 import os
 import re
 import sys
@@ -1497,7 +1499,7 @@ def _not_context_managers(ctx: CheckContext, m: Module) -> Iterator[Finding]:
 def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
     """WC105: `self.x` / `obj.x` / `self.dep.x` / `super().x` where the project class has no such member.
 
-    Also setterless properties, missing names in `patch.object` or `monkeypatch.setattr`, and a
+    The same for a name read from the class itself (`Cart.x`). Also setterless properties, missing names in `patch.object` or `monkeypatch.setattr`, and a
     method that the builtin a name holds does not have.
     """
     yield from builtin_members(ctx)
@@ -1542,6 +1544,7 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
                 continue  # supplied by a subclass or a sibling mixin
             reported.add((cls, acc.attr))
             yield _unknown_member_finding(ctx, m, acc.receiver, acc.attr, acc.line, cls)
+        yield from _unknown_class_attributes(ctx, m, reported)
         for acc in m.member_stores:
             if not ctx.is_new_line(m, acc.line):
                 continue
@@ -1564,6 +1567,32 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
                 f"Add `@{acc.attr}.setter` to `{info.name}`, or remove this assignment.",
                 f"{cls}.{acc.attr}",
             )
+
+
+# `Cart.mro` and `Color.__members__` come from the metaclass: `type`, `ABCMeta` or `EnumMeta`.
+_METACLASS_NAMES = frozenset(dir(enum.EnumMeta)) | frozenset(dir(abc.ABCMeta))
+
+
+def _unknown_class_attributes(ctx: CheckContext, m: Module, reported: set[tuple[str, str]]) -> Iterator[Finding]:
+    """`Cart.crate()` and `Color.BLEU`: a name read from the project class itself."""
+    idx = ctx.index
+    for ref in m.attr_refs:
+        if ref.attr.startswith("__") or ref.attr in _METACLASS_NAMES or not ctx.is_new_line(m, ref.line):
+            continue
+        if re.match(r"_\w+?__\w", ref.attr):
+            continue  # `_Cart__secret` is how `__secret` of `Cart` is read from outside
+        target = idx.resolve_local(m, ref.base)
+        if target is None or target.kind != "class" or (target.fq, ref.attr) in reported:
+            continue
+        if ref.attr in idx.foreign_attr_stores or idx.class_has_member(target.fq, ref.attr) is not False:
+            continue
+        # Code can add names to the class or to one of its bases while the program runs.
+        if any(target.fq == cls or target.fq in idx.descendants(cls) for cls in idx.classes_with_setattr):
+            continue
+        if ctx.deps.is_external(target.module.split(".")[0]) or len(files_for_module(ctx, target.module)) > 1:
+            continue  # the class may be another one with the same name
+        reported.add((target.fq, ref.attr))
+        yield _unknown_member_finding(ctx, m, ref.base, ref.attr, ref.line, target.fq)
 
 
 def _setterless_property_owner(ctx: CheckContext, cls: str, attr: str) -> str | None:

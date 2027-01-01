@@ -1902,6 +1902,145 @@ def test_wc105_after_super_is_silent_when_the_name_exists_or_cannot_be_known(rep
     assert not findings_for(repo.check(), "WC105")
 
 
+CLASS_READS = """import abc
+import enum
+
+import ext
+
+
+class Cart:
+    size = 0
+
+    def __init__(self):
+        self.items = []
+
+    @classmethod
+    def create(cls, size):
+        return cls()
+
+
+class Basket(Cart):
+    pass
+
+
+class Color(enum.Enum):
+    BLUE = 1
+
+
+class Shape(abc.ABC):
+    pass
+
+
+class Outside(ext.Model):
+    pass
+
+
+class Meta(type):
+    pass
+
+
+class Made(metaclass=Meta):
+    pass
+
+
+class MadeChild(Made):
+    pass
+
+
+class Open:
+    def __getattr__(self, name):
+        return name
+
+
+class Patched:
+    pass
+
+
+class PatchedChild(Patched):
+    pass
+
+
+for name in ("load", "save"):
+    setattr(Patched, name, print)
+
+
+@ext.rebuild
+class Rebuilt:
+    pass
+"""
+
+
+@pytest.mark.parametrize(
+    ("code", "message", "hint"),
+    [
+        ("Cart.crate(2)", "`Cart.crate`: `Cart` (app/cart.py:7) has no member `crate`", "create(size)"),
+        ("Basket.crate(2)", "`Basket.crate`: `Basket` (app/cart.py:18) has no member `crate`", "create(size)"),
+        ("Color.BLEU", "`Color.BLEU`: `Color` (app/cart.py:22) has no member `BLEU`", "`BLUE`"),
+        ("[Color.BLEU for _ in ()]", "`Color.BLEU`: `Color` (app/cart.py:22) has no member `BLEU`", "`BLUE`"),
+        ("Shape.regster(int)", "`Shape.regster`: `Shape` (app/cart.py:26) has no member `regster`", ""),
+    ],
+)
+def test_wc105_a_wrong_name_on_a_class(repo, code, message, hint):
+    use = f"from app.cart import Basket, Cart, Color, Shape\n\n\ndef use():\n    return {code}\n"
+    repo.write({"app/cart.py": CLASS_READS, "app/use.py": use})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert f.message == message
+    assert hint in f.hint
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "Cart.create(2), Cart.size, Basket.create(2), Color.BLUE",
+        "Cart.items",  # only instances have it, but the class does define it
+        # on every class, or on every class of that kind
+        "Cart.mro(), Cart.__name__, Cart.__subclasses__(), Color.__members__, Color._member_map_, Shape.register(int)",
+        "Outside.objects, Made.anything, MadeChild.anything, Open.anything, Rebuilt.anything",
+        "Patched.load(), PatchedChild.load()",
+        "Cart.patched_in",
+        "Cart._Cart__secret",
+        "Cart.crate() if hasattr(Cart, 'crate') else None",
+        "[Cart.crate for Cart in (1, 2)]",
+    ],
+)
+def test_wc105_a_name_on_a_class_that_exists_or_cannot_be_known_is_silent(repo, code):
+    names = "Basket, Cart, Color, Made, MadeChild, Open, Outside, Patched, PatchedChild, Rebuilt, Shape"
+    repo.write(
+        {
+            "app/cart.py": CLASS_READS,
+            "app/patch.py": "from app import cart\n\ncart.Cart.patched_in = 1\n",
+            "app/use.py": f"from app.cart import {names}\n\n\ndef use():\n    return {code}\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "from app.cart import Cart\n\n\ndef use(Cart):\n    return Cart.crate()\n",
+        "from app.cart import Cart\n\n\ndef use():\n    try:\n        return Cart.crate()\n"
+        "    except AttributeError:\n        return None\n",
+        "import pytest\nfrom app.cart import Cart\n\n\ndef test_gone():\n    with pytest.raises(AttributeError):\n"
+        "        Cart.crate()\n",
+        "try:\n    from ext import Cart\nexcept ImportError:\n    from app.cart import Cart\n\nCart.crate()\n",
+        "import ext\n\n\nclass Cart:\n    pass\n\n\nCart = ext.wrap(Cart)\nCart.crate()\n",
+        "from ext import wrap\nfrom app.cart import Cart\n\nCart = wrap(Cart)\nCart.crate()\n",
+        "import ext\n\nif ext.FAST:\n    class Cart:\n        crate = 1\nelse:\n    class Cart:\n        pass\n\n"
+        "Cart.crate\n",
+    ],
+)
+def test_wc105_a_class_name_that_may_hold_something_else_is_silent(repo, code):
+    repo.write({"app/cart.py": CLASS_READS, "app/use.py": code})
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_class_reads_work_from_the_cache(repo):
+    repo.write({"app/cart.py": CLASS_READS, "app/use.py": "from app.cart import Cart, Patched\n\nPatched.load()\n"})
+    for _ in range(2):
+        assert not findings_for(repo.check(use_cache=True), "WC105")
+
+
 def test_wc104_databricks_notebook_globals_are_silent(repo):
     repo.write(
         {

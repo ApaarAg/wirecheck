@@ -16,6 +16,7 @@
 - WC403 warns when a new test has the name of another test in the same module or class, so only one of them runs (#107).
 
 **Fewer false alarms**
+- WC105 and WC201 leave a class alone that is defined twice or replaced in its module, as in `Cart = wrap(Cart)` (#230).
 - The claim check and `wirecheck trust` read the test runs of a Claude Code subagent from its own log (#381). They count
   only when nothing else could have changed the files meanwhile; otherwise the answer stays `unknown`.
 - WC103 knows that `from app import Net` gives a class when `app/__init__.py` imports it from `Net.py` (#279).
@@ -25,6 +26,7 @@
   cases (#407).
 
 **Catches more**
+- WC105 checks names read from a project class itself, such as `Cart.crate()` and `Color.BLEU` (#230).
 - WC201 checks the arguments of `super().__init__()` when the class has exactly one base class, in the project (#92).
 - WC201 checks the arguments of other `super().method()` calls the same way (#313).
 - WC201 reports a Flask route whose path and function parameters do not have the same names (#435).

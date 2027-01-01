@@ -546,6 +546,8 @@ class _Collector(ast.NodeVisitor):
         self._scope_bind(name, line, imported)
         if self._at_top:
             self.mod.top_bound.add(name)
+            if name in self.mod.classes:
+                self.mod.classes[name].dynamic = True  # `Cart = wrap(Cart)`: no longer that class
 
     def _bind_params(self, args: ast.arguments, line: int) -> None:
         for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
@@ -685,7 +687,10 @@ class _Collector(ast.NodeVisitor):
                 bases=[_dotted(b) for b in node.bases] + [_dotted(k.value) for k in node.keywords],
                 has_docstring=_has_docstring(node),
             )
-            self.mod.classes[node.name] = pyfacts.class_info(node)
+            info = pyfacts.class_info(node)
+            if node.name in self.mod.classes:
+                info.dynamic = True  # two definitions, such as in `if` and `else`: either may be the one that runs
+            self.mod.classes[node.name] = info
         self._docstring_markers(node)
         for deco in node.decorator_list:
             self.visit(deco)
@@ -1347,6 +1352,8 @@ class _Collector(ast.NodeVisitor):
         func = node.func
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "__all__":
             self.mod.dunder_all_partial = True
+        if node.args and _dotted(func).split(".")[-1] == "setattr" and (receiver := _dotted(node.args[0])):
+            self.mod.setattr_receivers.add(receiver)
         site = pyfacts.call_site(node)
         site.result_use = self.result_uses.get(id(node), "")
         site.none_result_uses = self.none_uses.get(id(node), [])
