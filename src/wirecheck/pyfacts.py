@@ -2466,6 +2466,11 @@ def expects_call_error(node: ast.With | ast.AsyncWith) -> bool:
     return _expects_raise(node, _CALL_ERRORS)
 
 
+def expects_process_error(node: ast.With | ast.AsyncWith) -> bool:
+    """`with pytest.raises(CalledProcessError):` and friends: a test starts a command that fails on purpose."""
+    return _expects_raise(node, {"CalledProcessError", "SubprocessError", "Exception", "BaseException"})
+
+
 def expects_attribute_error(node: ast.With | ast.AsyncWith) -> bool:
     """`with pytest.raises(AttributeError):` and friends: a test makes a bad assignment on purpose."""
     return _expects_raise(node, {"AttributeError", "Exception", "BaseException"})

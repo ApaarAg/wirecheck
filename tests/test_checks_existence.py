@@ -3483,6 +3483,59 @@ def test_wc105_builtin_generic_parameter_valid_method(repo, annotation, method):
     assert not findings_for(repo.check(), "WC105")
 
 
+@pytest.mark.parametrize("method", ["run", "call", "check_call", "check_output", "Popen"])
+def test_wc101_subprocess_missing_module(repo, method):
+    repo.write(
+        {
+            "app/worker.py": "",
+            "start.py": f'import subprocess, sys\nsubprocess.{method}([sys.executable, "-m", "app.wroker"])\n',
+        }
+    )
+    (error,) = findings_for(repo.check(), "WC101")
+    assert "app.wroker" in error.message
+    assert "worker" in error.hint
+    assert error.line == 2
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        'sys.executable, "-m", "app.users"',
+        'sys.executable, "-m", "app.cli"',
+        'sys.executable, "-m", "pytest"',
+        'sys.executable, "-m", "pip"',
+        'sys.executable, "-m", name',
+        '"git", "commit", "-m", "app.wroker"',
+        'sys.executable, "script.py", "-m", "app.wroker"',
+    ],
+)
+def test_wc101_subprocess_near_miss(repo, args):
+    repo.write(
+        {
+            "app/cli/__init__.py": "",
+            "app/cli/__main__.py": "",
+            "start.py": f"import subprocess, sys\nsubprocess.run([{args}])\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "subprocess.run(CMD, cwd=folder)",
+        "subprocess.run(CMD, env={'PYTHONPATH': folder})",
+        "subprocess.run(CMD, **options)",
+        "os.chdir(folder)\n    subprocess.run(CMD)",
+        "with pytest.raises(subprocess.CalledProcessError):\n        subprocess.run(CMD, check=True)",
+    ],
+)
+def test_wc101_subprocess_that_may_find_other_modules_is_silent(repo, call):
+    call = call.replace("CMD", '[sys.executable, "-m", "app.made"]')
+    repo.write({"start.py": f"import os, subprocess, sys\nimport pytest\n\ndef test_a(folder, options):\n    {call}\n"})
+    assert not findings_for(repo.check(), "WC101")
+
+
 def test_wc105_tuple_assignment_missing_member(repo):
     repo.write(
         {
