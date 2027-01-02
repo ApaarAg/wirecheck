@@ -1516,16 +1516,47 @@ def test_wc105_wrong_name_on_imported_project_class(repo):
     assert "`create()`" in finding.hint
 
 
+def test_wc105_class_changed_by_setattr_in_another_module_is_unknown(repo):
+    repo.write(
+        {
+            "app/cart.py": "class Cart:\n    pass\n",
+            "app/patch.py": "from app.cart import Cart\n\nsetattr(Cart, 'crate', 1)\n",
+            "app/shop.py": "from app.cart import Cart\n\nCart.crate\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
 @pytest.mark.parametrize(
     "source",
     [
         "from vendor import Base\n\nclass Cart(Base):\n    pass\n\nCart.crate()\n",
         "class Meta(type):\n    pass\n\nclass Cart(metaclass=Meta):\n    pass\n\nCart.crate()\n",
         "class Cart:\n    def __getattr__(self, name):\n        return name\n\nCart.crate()\n",
-        "class Cart:\n    pass\n\nCart.mro()\nCart.__name__\n",
+        "class Cart:\n    pass\n\nCart.mro()\nCart.__name__\nCart.__subclasses__()\n",
+        "import abc\n\nclass Shape(abc.ABC):\n    pass\n\nShape.register(int)\n",
+        "from enum import Enum\n\nclass Color(Enum):\n    BLUE = 1\n\nColor._member_map_\n",
+        "class Cart:\n    pass\n\nCart._Cart__secret\n",
         "class Cart:\n    pass\n\n\ndef inspect(Cart):\n    Cart.crate()\n",
+        "class Cart:\n    pass\n\n\ndef wrap(cls):\n    return cls\n\nCart = wrap(Cart)\nCart.crate()\n",
+        "class Cart:\n    crate = 1\n\nif condition:\n    class Cart:\n        pass\nelse:\n    class Cart:\n        pass\n\nCart.crate\n",
+        "class Cart:\n    pass\n\nsetattr(Cart, 'crate', 1)\nCart.crate\n",
+        "class Cart:\n    pass\n\nif hasattr(Cart, 'crate'):\n    Cart.crate()\n",
     ],
-    ids=["external-base", "metaclass", "getattr", "class-common-members", "shadowed-class-name"],
+    ids=[
+        "external-base",
+        "metaclass",
+        "getattr",
+        "class-common-members",
+        "abc-metaclass",
+        "enum-metaclass",
+        "mangled-private",
+        "shadowed-class-name",
+        "wrapped-class",
+        "duplicate-definitions",
+        "setattr",
+        "hasattr",
+    ],
 )
 def test_wc105_class_access_near_misses_stay_silent(repo, source):
     repo.write({"app/api.py": source})

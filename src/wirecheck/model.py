@@ -343,6 +343,7 @@ class Module:
     len_uses: list[MemberAccess] = field(default_factory=list)  # `len(x)` -> attr is the needed `__len__`
     markers: list[Marker] = field(default_factory=list)
     foreign_attr_stores: set[str] = field(default_factory=set)  # `obj.x = ...` where obj is not self/cls
+    setattr_receivers: set[str] = field(default_factory=set)  # class receivers passed to `setattr`
     nameerror_guarded: set[tuple[str, int]] = field(
         default_factory=set
     )  # (name, line) refs guarded by except NameError

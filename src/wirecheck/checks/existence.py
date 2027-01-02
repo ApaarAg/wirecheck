@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import abc
 import ast
 import builtins
+import enum
 import os
 import re
 import sys
@@ -1794,12 +1796,18 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
             if not ctx.is_new_line(m, acc.line) or acc.attr.startswith("__"):
                 continue
             after_super = acc.type_expr.startswith("@super:")
-            class_access = acc.type_expr.startswith("@class:")
+            class_access = acc.type_expr.startswith("@class:") or (
+                acc.type_expr.startswith("@import:")
+                and (ref := idx.resolve_dotted(m, acc.type_expr[8:])) is not None
+                and ref.kind == "class"
+            )
             cls = idx.super_class(m, acc.type_expr[7:]) if after_super else idx.resolve_type(m, acc.type_expr)
             if cls is None or (cls, acc.attr) in reported or acc.attr in foreign:
                 continue
-            if class_access and hasattr(type, acc.attr):
-                continue  # `mro` and other attributes supplied by the metaclass `type`
+            if class_access and any(hasattr(meta, acc.attr) for meta in (type, abc.ABCMeta, enum.EnumMeta)):
+                continue  # attributes supplied by the class's metaclass
+            if class_access and re.match(r"_\w+?__\w", acc.attr):
+                continue  # Python name-mangles this private attribute on the class
             if acc.via_property:
                 owner_name, prop_name = acc.via_property.split(".", 1)
                 owner_fq = f"{m.name}.{owner_name}"
@@ -1816,6 +1824,10 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
                     continue  # a subclass may override the property with another type
             if idx.class_has_member(cls, acc.attr) is not False:
                 continue
+            if class_access and any(
+                cls == target or cls in idx.descendants(target) for target in idx.classes_with_setattr
+            ):
+                continue  # code elsewhere may add attributes to this class or a base
             # `super()` never looks in a subclass, so there the name of an override proves nothing.
             if (
                 not after_super

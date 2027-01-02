@@ -648,6 +648,8 @@ class _Collector(ast.NodeVisitor):
             scope.unsafe.add(name)
 
     def _bind(self, name: str, line: int, imported: bool = False) -> None:
+        if self._at_top and name in self.mod.classes:
+            self.mod.classes[name].dynamic = True  # a repeated definition or `Cart = wrap(Cart)` is not certain
         self._scope_bind(name, line, imported)
         if self._at_top:
             self.mod.top_bound.add(name)
@@ -823,7 +825,10 @@ class _Collector(ast.NodeVisitor):
                 bases=[_dotted(b) for b in node.bases] + [_dotted(k.value) for k in node.keywords],
                 has_docstring=_has_docstring(node),
             )
-            self.mod.classes[node.name] = pyfacts.class_info(node)
+            info = pyfacts.class_info(node)
+            if node.name in self.mod.classes:
+                info.dynamic = True  # two definitions may leave either class at runtime
+            self.mod.classes[node.name] = info
         self._docstring_markers(node)
         for deco in node.decorator_list:
             self.visit(deco)
@@ -1553,6 +1558,10 @@ class _Collector(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         self._record_custom_test_env(node)
+        if node.args and pyfacts.dotted(node.func).split(".")[-1] == "setattr":
+            receiver = pyfacts.dotted(node.args[0])
+            if receiver:
+                self.mod.setattr_receivers.add(receiver)
         if pyfacts.is_test_special_case(node):
             self.mod.markers.append(Marker(node.lineno, "test-special-case", ast.unparse(node)[:80]))
         if not self.debug_depth and (dbg := self._debugger_call_label(node)):

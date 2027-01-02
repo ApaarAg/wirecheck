@@ -72,7 +72,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "pyw", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 80
+_CACHE_SCHEMA = 82
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -362,6 +362,7 @@ class ProjectIndex:
     _classes: dict[str, tuple[Module, ClassInfo]] | None = None
     _subclasses: dict[str, set[str]] | None = None
     _foreign_stores: set[str] | None = None
+    _setattr_classes: set[str] | None = None
     _base_cache: dict[str, list[Ref | None]] = field(default_factory=dict)
     # Loaded cache entries not consumed yet, keyed "sha:path:name". Entries are
     # popped as they are turned into modules, so a warm run does not retain a
@@ -806,6 +807,14 @@ class ProjectIndex:
             )
         return self._foreign_stores
 
+    @property
+    def classes_with_setattr(self) -> set[str]:
+        """Project classes that may gain attributes through `setattr(Class, ...)`."""
+        if self._setattr_classes is None:
+            refs = [self.resolve_dotted(mod, name) for mod in self.modules.values() for name in mod.setattr_receivers]
+            self._setattr_classes = {ref.fq for ref in refs if ref is not None and ref.kind == "class"}
+        return self._setattr_classes
+
     @staticmethod
     def _builtin_has(base: str, name: str) -> bool:
         if base in _ENUM_BASES:
@@ -1000,6 +1009,7 @@ _SET_FIELDS = (
     "referenced_names",
     "string_refs",
     "foreign_attr_stores",
+    "setattr_receivers",
     "file_suppressions",
 )
 
