@@ -18,7 +18,7 @@ from pathlib import PurePosixPath
 from ..deps import _NEWER_STDLIB
 from ..gitdiff import PYTHON_SUFFIXES, ChangeSet, decode_source, decode_text
 from ..index import list_files
-from ..model import Finding, HiddenUse, ImportRef, Module, NameUse, Severity
+from ..model import Finding, HiddenUse, ImportRef, MemberAccess, Module, NameUse, Severity
 from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, bound_spec, close_matches, did_you_mean, finding, signature_hint
 from .wiring import _read_text
@@ -1796,11 +1796,7 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
             if not ctx.is_new_line(m, acc.line) or acc.attr.startswith("__"):
                 continue
             after_super = acc.type_expr.startswith("@super:")
-            class_access = (acc.type_expr.startswith("@class:") and acc.receiver == acc.type_expr[7:]) or (
-                acc.type_expr.startswith("@import:")
-                and (ref := idx.resolve_dotted(m, acc.type_expr[8:])) is not None
-                and ref.kind == "class"
-            )
+            class_access = _is_class_receiver(ctx, m, acc)
             cls = idx.super_class(m, acc.type_expr[7:]) if after_super else idx.resolve_type(m, acc.type_expr)
             if cls is None or (cls, acc.attr) in reported or acc.attr in foreign:
                 continue
@@ -1874,6 +1870,8 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
         for acc in m.member_stores:
             if not ctx.is_new_line(m, acc.line):
                 continue
+            if _is_class_receiver(ctx, m, acc):
+                continue  # class assignment does not test an instance property's setter
             cls = idx.resolve_type(m, acc.type_expr)
             if cls is None or (cls, acc.attr) in reported:
                 continue
@@ -1893,6 +1891,15 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
                 f"Add `@{acc.attr}.setter` to `{info.name}`, or remove this assignment.",
                 f"{cls}.{acc.attr}",
             )
+
+
+def _is_class_receiver(ctx: CheckContext, mod: Module, access: MemberAccess) -> bool:
+    if access.type_expr.startswith("@class:"):
+        return access.receiver == access.type_expr[7:]
+    if access.type_expr.startswith("@import:"):
+        ref = ctx.index.resolve_dotted(mod, access.type_expr[8:])
+        return ref is not None and ref.kind == "class"
+    return False
 
 
 def _setterless_property_owner(ctx: CheckContext, cls: str, attr: str) -> str | None:
