@@ -72,7 +72,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "pyw", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 79
+_CACHE_SCHEMA = 80
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -637,6 +637,8 @@ class ProjectIndex:
 
     def resolve_type(self, mod: Module, type_expr: str) -> str | None:
         """Fully qualified project class for a receiver type, or None."""
+        if type_expr.startswith("@enter:"):
+            return self._enter_type(mod, type_expr[7:])
         if type_expr.startswith("@class:"):
             fq = f"{mod.name}.{type_expr[7:]}"
             return fq if self.class_info(fq) else None
@@ -666,6 +668,35 @@ class ProjectIndex:
             return self.resolve_type(owner_mod, owner_type)
         ref = self.resolve_dotted(mod, type_expr)
         return ref.fq if ref is not None and ref.kind == "class" else None
+
+    def _enter_type(self, mod: Module, type_expr: str) -> str | None:
+        """Class of `x` in `with Expr as x:` when `Expr`'s `__enter__` always returns `self`."""
+        if type_expr.startswith("@enter:"):
+            return None
+        cls_fq = self.resolve_type(mod, type_expr)
+        if cls_fq is None:
+            return None
+        owner = self._enter_owner(cls_fq)
+        if owner is None:
+            return None
+        owner_entry = self.class_info(owner)
+        if owner_entry is None or not owner_entry[1].enter_returns_self:
+            return None
+        return cls_fq
+
+    def _enter_owner(self, fq: str, _seen: frozenset[str] = frozenset()) -> str | None:
+        entry = self.class_info(fq)
+        if entry is None or fq in _seen or entry[1].dynamic:
+            return None
+        if "__enter__" in entry[1].own_members():
+            return fq
+        owners: set[str] = set()
+        for base in self.class_bases(fq):
+            if base is None:
+                return None
+            if base.kind == "class" and (found := self._enter_owner(base.fq, _seen | {fq})):
+                owners.add(found)
+        return owners.pop() if len(owners) == 1 else None  # two different ones: the base order decides
 
     def super_class(self, mod: Module, name: str) -> str | None:
         """The project class where `super()` starts to look, in a method of class `name` of `mod`.
@@ -1094,6 +1125,7 @@ def _module_from_dict(d: dict) -> Module:
                 "instance_attrs": set(v["instance_attrs"]),
                 "read_only": set(v["read_only"]),
                 "property_types": dict(v.get("property_types", {})),
+                "enter_returns_self": bool(v.get("enter_returns_self", False)),
             }
         )
         for k, v in d["classes"].items()
