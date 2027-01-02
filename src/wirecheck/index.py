@@ -653,9 +653,11 @@ class ProjectIndex:
             owner_type = target_mod.module_types.get(imp.name)
             if owner_type:
                 return self.resolve_type(target_mod, owner_type)
+            ref = self.resolve_export(imp.module, imp.name)
+            if ref is not None and ref.kind == "class":
+                return ref.fq
             if imp.name in target_mod.top_bound:
                 return None
-            ref = self.resolve_export(imp.module, imp.name)
             if ref is None or ref.kind != "value":
                 return None
             owner_mod = self.modules.get(ref.module)

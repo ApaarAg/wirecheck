@@ -1489,6 +1489,49 @@ def test_wc105_method_a_dict_does_not_have(repo):
     assert "`key in d`" in f.hint
 
 
+def test_wc105_wrong_name_on_project_class_and_enum(repo):
+    repo.write(
+        {
+            "app/api.py": (
+                "from enum import Enum\n\nclass Cart:\n    @classmethod\n    def create(cls):\n        return cls()\n\n"
+                "class Color(Enum):\n    BLUE = 'blue'\n\nCart.crate()\nColor.BLEU\n"
+            )
+        }
+    )
+    found = findings_for(repo.check(), "WC105")
+    assert len(found) == 2
+    assert any("`Cart.crate`" in item.message and "`create()`" in item.hint for item in found)
+    assert any("`Color.BLEU`" in item.message and "`BLUE`" in item.hint for item in found)
+
+
+def test_wc105_wrong_name_on_imported_project_class(repo):
+    repo.write(
+        {
+            "app/cart.py": "class Cart:\n    @classmethod\n    def create(cls):\n        return cls()\n",
+            "app/shop.py": "from app.cart import Cart\n\nCart.crate()\n",
+        }
+    )
+    (finding,) = findings_for(repo.check(), "WC105")
+    assert "`Cart.crate`" in finding.message
+    assert "`create()`" in finding.hint
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from vendor import Base\n\nclass Cart(Base):\n    pass\n\nCart.crate()\n",
+        "class Meta(type):\n    pass\n\nclass Cart(metaclass=Meta):\n    pass\n\nCart.crate()\n",
+        "class Cart:\n    def __getattr__(self, name):\n        return name\n\nCart.crate()\n",
+        "class Cart:\n    pass\n\nCart.mro()\nCart.__name__\n",
+        "class Cart:\n    pass\n\n\ndef inspect(Cart):\n    Cart.crate()\n",
+    ],
+    ids=["external-base", "metaclass", "getattr", "class-common-members", "shadowed-class-name"],
+)
+def test_wc105_class_access_near_misses_stay_silent(repo, source):
+    repo.write({"app/api.py": source})
+    assert not findings_for(repo.check(), "WC105")
+
+
 def test_wc105_on_a_literal_and_an_annotated_parameter(repo):
     repo.write(
         {

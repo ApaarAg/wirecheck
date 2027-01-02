@@ -555,6 +555,14 @@ class _Collector(ast.NodeVisitor):
 
     def _receiver_type_and_source(self, node: ast.expr) -> tuple[str, str]:
         if isinstance(node, ast.Name):
+            scope = self.scope
+            locally_bound = False
+            while scope is not None and scope.kind != "module":
+                locally_bound = locally_bound or node.id in scope.bound
+                scope = scope.parent
+            symbol = self.mod.symbols.get(node.id)
+            if not locally_bound and node.id in self.mod.classes and symbol is not None and symbol.kind == "class":
+                return f"@class:{node.id}", ""
             return self._lookup(node.id), ""
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             owner = self._lookup(node.value.id)

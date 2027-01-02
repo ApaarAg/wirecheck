@@ -1794,9 +1794,12 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
             if not ctx.is_new_line(m, acc.line) or acc.attr.startswith("__"):
                 continue
             after_super = acc.type_expr.startswith("@super:")
+            class_access = acc.type_expr.startswith("@class:")
             cls = idx.super_class(m, acc.type_expr[7:]) if after_super else idx.resolve_type(m, acc.type_expr)
             if cls is None or (cls, acc.attr) in reported or acc.attr in foreign:
                 continue
+            if class_access and hasattr(type, acc.attr):
+                continue  # `mro` and other attributes supplied by the metaclass `type`
             if acc.via_property:
                 owner_name, prop_name = acc.via_property.split(".", 1)
                 owner_fq = f"{m.name}.{owner_name}"
@@ -1814,8 +1817,10 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
             if idx.class_has_member(cls, acc.attr) is not False:
                 continue
             # `super()` never looks in a subclass, so there the name of an override proves nothing.
-            if not after_super and (
-                idx.is_mixin(cls) or any(idx.class_has_member(d, acc.attr) for d in idx.descendants(cls))
+            if (
+                not after_super
+                and not class_access
+                and (idx.is_mixin(cls) or any(idx.class_has_member(d, acc.attr) for d in idx.descendants(cls)))
             ):
                 continue  # supplied by a subclass or a sibling mixin
             reported.add((cls, acc.attr))
