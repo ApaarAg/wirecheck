@@ -320,12 +320,27 @@ def value_type(value: ast.expr | None, names: dict[str, str]) -> str:
 
 
 def call_site(node: ast.Call) -> CallSite:
+    # `*[a, b]` and `**{"k": v}` can be read, so they count like arguments written out.
+    args: list[ast.expr] = []
+    for arg in node.args:
+        literal = isinstance(arg, ast.Starred) and isinstance(arg.value, (ast.List, ast.Tuple))
+        args += arg.value.elts if literal else [arg]
+    kwnames: list[str] = []
+    kwstar = False
+    for keyword in node.keywords:
+        if keyword.arg:
+            kwnames.append(keyword.arg)
+            continue
+        keys = keyword.value.keys if isinstance(keyword.value, ast.Dict) else [None]
+        names = [k.value for k in keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
+        kwnames += names
+        kwstar = kwstar or len(names) < len(keys)
     return CallSite(
         line=node.lineno,
-        nargs=sum(1 for a in node.args if not isinstance(a, ast.Starred)),
-        kwnames=[k.arg for k in node.keywords if k.arg],
-        star=any(isinstance(a, ast.Starred) for a in node.args),
-        kwstar=any(k.arg is None for k in node.keywords),
+        nargs=sum(1 for a in args if not isinstance(a, ast.Starred)),
+        kwnames=kwnames,
+        star=any(isinstance(a, ast.Starred) for a in args),
+        kwstar=kwstar,
         end_line=node.end_lineno or node.lineno,
     )
 
@@ -383,22 +398,31 @@ def _truth_parts(node: ast.expr) -> list[ast.expr]:
     return [p for v in node.values for p in _truth_parts(v)] if isinstance(node, ast.BoolOp) else [node]
 
 
-def result_uses(tree: ast.Module) -> dict[int, str]:
-    """`id(call)` -> `CallSite.result_use` for every call whose result is awaited or used as a plain value."""
+def result_uses(tree: ast.Module) -> tuple[dict[int, str], dict[int, str]]:
+    """`id(call)` -> `CallSite.result_use` for every call whose result is awaited or used as a plain value,
+    and `id(call)` -> `CallSite.sequence_use`."""
     uses: dict[int, str] = {}
+    sequences: dict[int, str] = {}
     builtin_args: list[tuple[str, int]] = []
     names: dict[tuple[int, str], list[ast.Name]] = {}  # (function, name) -> where the function reads or binds it
     shared: set[tuple[int, str]] = set()  # names that a nested or an outer function may use as well
     stored: list[tuple[int, str, int]] = []  # `x = load()` in a function: (function, "x", id of the call)
     rebound: set[str] = set()  # builtins to which the file gives another meaning
+    tried: set[int] = set()  # inside `try: ... except TypeError`, where an `await` may fail on purpose
     todo: list[tuple[ast.AST, tuple[int, ...]]] = [(tree, ())]
     while todo:
         node, functions = todo.pop()
         if isinstance(node, _USES_VALUES):
             for part in _used_as_value(node):
                 uses[id(part)] = "value"
+            if isinstance(node, ast.Subscript):
+                sequences[id(node.value)] = "[...]"
+        if isinstance(node, (ast.Try, ast.TryStar)) and any(
+            _names_exception(h.type, {"TypeError"}) for h in node.handlers
+        ):
+            tried.update(id(sub) for sub in _walk_own(node.body))
         match node if isinstance(node, _TELLS_USE) else None:
-            case ast.Await(value=value):
+            case ast.Await(value=value) if id(node) not in tried:
                 uses[id(value)] = "await"
             case ast.Name(id=name, ctx=ctx):
                 if functions:
@@ -426,6 +450,8 @@ def result_uses(tree: ast.Module) -> dict[int, str]:
             functions = (*functions, id(node))
         todo += [(c, functions) for c in ast.iter_child_nodes(node) if not isinstance(c, _LEAVES)]
     uses.update((arg, "value") for name, arg in builtin_args if name not in rebound)
+    if not {"len", "*"} & rebound:  # a star import may bring its own `len`
+        sequences.update((arg, "len()") for name, arg in builtin_args if name == "len")
     for function, name, call in stored:
         found = names[(function, name)]
         reads = [n for n in found if isinstance(n.ctx, ast.Load)]
@@ -433,7 +459,7 @@ def result_uses(tree: ast.Module) -> dict[int, str]:
         once = (function, name) not in shared and len(found) == len(reads) + 1
         if once and all(uses.get(id(n)) == "value" for n in reads):
             uses[call] = "value"
-    return uses
+    return uses, sequences
 
 
 _PLAIN_TYPES = {"int", "float", "bool", "str", "bytes", "complex", "list", "tuple", "dict", "set", "frozenset", "None"}
@@ -589,7 +615,7 @@ def none_result_uses(tree: ast.Module) -> dict[int, list[tuple[str, int]]]:
     return uses
 
 
-def call_result(node: FunctionNode) -> str:
+def call_result(node: FunctionNode, trust_annotation: bool = True) -> str:
     """`Symbol.call_result` for an undecorated function, or one whose decorators keep its result."""
     returns: list[ast.Return] = []
     values: dict[str, list[ast.expr]] = {}  # `x = [1]` -> what the name is given
@@ -599,6 +625,7 @@ def call_result(node: FunctionNode) -> str:
     while todo:
         sub = todo.pop()
         if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            bound.update(name for inner in ast.walk(sub) if isinstance(inner, ast.Nonlocal) for name in inner.names)
             continue
         generator = generator or isinstance(sub, (ast.Yield, ast.YieldFrom))
         if isinstance(sub, ast.Return):
@@ -607,6 +634,8 @@ def call_result(node: FunctionNode) -> str:
             values.setdefault(sub.targets[0].id, []).append(sub.value)
         elif isinstance(sub, ast.Name) and not isinstance(sub.ctx, ast.Load):
             bound[sub.id] += 1
+        elif isinstance(sub, ast.MatchAs) and sub.name:
+            bound[sub.name] += 1
         elif isinstance(sub, (ast.Global, ast.Nonlocal)):
             bound.update(sub.names)
         todo += ast.iter_child_nodes(sub)
@@ -614,7 +643,7 @@ def call_result(node: FunctionNode) -> str:
         return "async generator" if generator else "coroutine"
     if generator:
         return "value"
-    if node.returns is not None:
+    if trust_annotation and node.returns is not None:
         declared = node.returns.value if isinstance(node.returns, ast.Subscript) else node.returns
         name = str(declared.value) if isinstance(declared, ast.Constant) else dotted(declared)
         return "value" if name in _PLAIN_TYPES else ""
@@ -623,6 +652,13 @@ def call_result(node: FunctionNode) -> str:
     bound.update(a.arg for a in ast.walk(node.args) if isinstance(a, ast.arg))
     plain_names = {n for n, given in values.items() if bound[n] == len(given) and all(map(_never_awaitable, given))}
     return "value" if all(_never_awaitable(r.value, plain_names) for r in returns) else ""
+
+
+def returns_plain_value(node: FunctionNode) -> bool:
+    """Whether every `return` of a plain function gives a literal or nothing, whatever its annotation says."""
+    if isinstance(node, ast.AsyncFunctionDef) or node.decorator_list or is_generator(node):
+        return False
+    return call_result(node, trust_annotation=False) == "value"
 
 
 def _strip_docstring(body: list[ast.stmt]) -> list[ast.stmt]:
@@ -873,6 +909,40 @@ def test_facts(
         elif isinstance(sub, ast.withitem):
             pass
     return asserts, skips, exact, weak
+
+
+def parametrize_missing_names(node: FunctionNode, decorators: list[ast.expr]) -> list[str]:
+    """Literal parametrized names missing from a test's declared arguments."""
+    names = set()
+    for deco in decorators:
+        if not isinstance(deco, ast.Call) or dotted(deco.func) != "pytest.mark.parametrize":
+            return []  # unknown decorators may change the signature
+        if any(isinstance(arg, ast.Starred) for arg in deco.args):
+            return []
+        if any(kw.arg is None for kw in deco.keywords):
+            return []
+        keywords = {kw.arg: kw.value for kw in deco.keywords}
+        indirect = keywords.get("indirect", deco.args[2] if len(deco.args) > 2 else None)
+        if indirect is not None and not (isinstance(indirect, ast.Constant) and indirect.value is False):
+            return []  # indirect fixture resolution is not known here
+        argnames = deco.args[0] if deco.args else keywords.get("argnames")
+        values = deco.args[1] if len(deco.args) > 1 else keywords.get("argvalues")
+        if not isinstance(values, (ast.List, ast.Tuple)) or any(isinstance(v, ast.Starred) for v in values.elts):
+            return []
+        if isinstance(argnames, ast.Constant) and isinstance(argnames.value, str):
+            current = [name.strip() for name in argnames.value.split(",") if name.strip()]
+        elif isinstance(argnames, (ast.List, ast.Tuple)) and all(
+            isinstance(item, ast.Constant) and isinstance(item.value, str) for item in argnames.elts
+        ):
+            current = [item.value for item in argnames.elts]
+        else:
+            return []
+        if not current or any(not name.isidentifier() for name in current):
+            return []
+        names.update(current)
+    args = node.args
+    declared = {arg.arg for arg in args.posonlyargs + args.args + args.kwonlyargs}
+    return sorted(names - declared)
 
 
 def param_cases(decorators: list[ast.expr]) -> int:
@@ -1327,6 +1397,7 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
     after_kw_only_marker = False
     candidates: dict[str, set[str]] = {}  # attribute -> types of the values assigned to it
     declared: dict[str, set[str]] = {}  # attribute -> annotated types (class body or `self.x: T`)
+    prop_returns: dict[str, set[str]] = {}  # property getter -> annotated return types
 
     for stmt in node.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1352,12 +1423,30 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
                 info.read_only.add(stmt.name)
             elif not decos & {f"{stmt.name}.getter", f"{stmt.name}.deleter"}:
                 info.read_only.discard(stmt.name)  # a setter, or a new definition of the name
+            is_prop_getter = (
+                not isinstance(stmt, ast.AsyncFunctionDef)
+                and len(stmt.decorator_list) == 1
+                and (
+                    decos <= {"property", "cached_property", "functools.cached_property"}
+                    or decos == {f"{stmt.name}.getter"}
+                )
+            )
+            is_prop_accessor = len(stmt.decorator_list) == 1 and decos <= {
+                f"{stmt.name}.setter",
+                f"{stmt.name}.deleter",
+            }
+            if is_prop_getter:
+                prop_returns.setdefault(stmt.name, set()).add(annotation_type(stmt.returns))
+            elif not is_prop_accessor:
+                # Any non-setter/deleter definition (async property, wrapped property, plain method) drops the type.
+                prop_returns.pop(stmt.name, None)
             _collect_self_stores(stmt, info, candidates, declared)
         elif isinstance(stmt, ast.Assign):
             for t in stmt.targets:
                 for n in ast.walk(t):
                     if isinstance(n, ast.Name):
                         info.class_attrs.add(n.id)
+                        prop_returns.pop(n.id, None)
                         if n.id == "__slots__":
                             info.instance_attrs.update(_string_elts(stmt.value))
             # `x = attr.ib()` is a field even without an annotation
@@ -1372,6 +1461,7 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             name = stmt.target.id
             info.class_attrs.add(name)
+            prop_returns.pop(name, None)
             ann = dotted(stmt.annotation.value) if isinstance(stmt.annotation, ast.Subscript) else ""
             if ann in ("ClassVar", "typing.ClassVar"):
                 pass
@@ -1384,18 +1474,28 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
             declared.setdefault(name, set()).add(annotation_type(stmt.annotation))
         elif isinstance(stmt, ast.ClassDef):
             info.class_attrs.add(stmt.name)
+            prop_returns.pop(stmt.name, None)
         elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
             for alias in stmt.names:
-                info.class_attrs.add((alias.asname or alias.name).split(".")[0])
+                bound_name = (alias.asname or alias.name).split(".")[0]
+                info.class_attrs.add(bound_name)
+                prop_returns.pop(bound_name, None)
         else:
             for n in ast.walk(stmt):
                 if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
                     info.class_attrs.add(n.id)
+                    prop_returns.pop(n.id, None)
                 elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     info.read_only.discard(n.name)  # under `if` or `try`, this may be the setter
+                    prop_returns.pop(n.name, None)
+                elif isinstance(n, ast.ClassDef):
+                    prop_returns.pop(n.name, None)
     if "__getattr__" in info.methods or "__getattribute__" in info.methods:
         info.dynamic = True
     info.attr_types = attribute_types(declared, candidates)
+    info.property_types = {
+        name: next(iter(types)) for name, types in prop_returns.items() if len(types) == 1 and next(iter(types))
+    }
     return info
 
 
@@ -1839,7 +1939,11 @@ def guarded_members(nodes: list[ast.stmt]) -> set[tuple[str, str]]:
     out: set[tuple[str, str]] = set()
     for nodes_root in nodes:
         for node in ast.walk(nodes_root):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or len(node.args) < 2:
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id == "isinstance" and node.args and (recv := dotted(node.args[0])):
+                out.add((recv, "__getitem__"))  # `isinstance(x, dict)` narrows what `x[k]` sees
+            if len(node.args) < 2:
                 continue
             if node.func.id == "hasattr" or (node.func.id == "getattr" and len(node.args) >= 3):
                 attr = node.args[1]
@@ -2405,6 +2509,44 @@ def pytestmark_skips(body: list[ast.stmt]) -> list[str]:
             if name.rsplit(".", 1)[-1] in SKIP_NAMES:
                 out.append(f"pytestmark: {name}")
     return out
+
+
+SWITCHED_OFF = "__test__ = False"
+SKIPPING_SETUPS = ("setup_method", "setup_class", "setUp", "setUpClass")
+
+
+def class_switch_offs(node: ast.ClassDef) -> list[str]:
+    """Ways to skip every test of a class from its own body: `__test__ = False`, or a setup that always skips."""
+    marks = []
+    collected = True
+    setups = SKIPPING_SETUPS if node.bases else SKIPPING_SETUPS[:2]  # `setUp` only runs in a `TestCase`
+    for stmt in node.body:
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            if stmt.value is not None and any(isinstance(t, ast.Name) and t.id == "__test__" for t in targets):
+                collected = not (isinstance(stmt.value, ast.Constant) and stmt.value.value is False)
+        elif (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and stmt.name in setups
+            and (skip := _always_skips(stmt.body))
+        ):
+            marks.append(f"{stmt.name}: {skip}")
+    return marks if collected else [SWITCHED_OFF, *marks]
+
+
+def _always_skips(body: list[ast.stmt]) -> str:
+    """The skip that a function reaches on every run, or "". Only its own top level, where no condition decides."""
+    for stmt in body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            name = dotted(stmt.value.func)
+            if name in ("pytest.skip", "self.skipTest", "cls.skipTest"):
+                return name
+        elif isinstance(stmt, ast.Raise):
+            name = dotted(stmt.exc.func if isinstance(stmt.exc, ast.Call) else stmt.exc)
+            return name if name in ("unittest.SkipTest", "SkipTest", "pytest.skip.Exception") else ""
+        elif not isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Import, ast.ImportFrom)):
+            return ""  # an `if`, a loop, `with`, `try` or `return` may leave before the skip
+    return ""
 
 
 def _module_skip_callee(stmt: ast.stmt) -> str:
