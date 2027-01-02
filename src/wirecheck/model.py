@@ -102,6 +102,7 @@ class Symbol:
     property_value: str = ""  # definite literal or simple return annotation for a property getter
     # What a call gives: "coroutine", "async generator", "value" (certainly nothing to await) or "" (unknown).
     call_result: str = ""
+    return_type: str = ""  # project class named by a function's return annotation
     returns_only_none: bool = False
     # "value": every way through returns something. "none": no `return` gives anything. "": anything else.
     return_kind: str = ""

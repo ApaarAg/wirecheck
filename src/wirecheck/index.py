@@ -72,7 +72,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "pyw", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 80
+_CACHE_SCHEMA = 81
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -637,6 +637,21 @@ class ProjectIndex:
 
     def resolve_type(self, mod: Module, type_expr: str) -> str | None:
         """Fully qualified project class for a receiver type, or None."""
+        if type_expr.startswith("@call:"):
+            ref = self.resolve_dotted(mod, type_expr[6:])
+            if ref is None or ref.kind != "function":
+                return None
+            owner = self.modules.get(ref.module)
+            sym = owner.symbols.get(ref.qual or ref.fq.rsplit(".", 1)[-1]) if owner else None
+            if (
+                sym is None
+                or sym.decorators
+                or sym.call_result in ("coroutine", "async generator")
+                or sym.is_generator
+                or not sym.return_type
+            ):
+                return None
+            return self.resolve_type(owner, sym.return_type)
         if type_expr.startswith("@enter:"):
             return self._enter_type(mod, type_expr[7:])
         if type_expr.startswith("@class:"):

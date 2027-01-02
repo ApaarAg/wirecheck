@@ -372,7 +372,13 @@ def value_type(value: ast.expr | None, names: dict[str, str]) -> str:
         return _agreed([value_type(v, names) for v in value.values if not _is_none(v)])
     if isinstance(value, ast.IfExp):
         return _agreed([value_type(v, names) for v in (value.body, value.orelse) if not _is_none(v)])
-    return constructor_type(value)
+    if typ := constructor_type(value):
+        return typ
+    if isinstance(value, ast.Call):
+        name = dotted(value.func)
+        if name:
+            return f"@call:{name}"
+    return ""
 
 
 def call_site(node: ast.Call) -> CallSite:
@@ -1803,6 +1809,17 @@ def local_types(
     # A container keeps its item type only when nothing in the scope binds its name again.
     stores = Counter(n.id for n in _walk_own(body) if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load))
     stores.update(filter(None, map(_pattern_and_handler_names, _walk_own(body))))
+    local_names = set(param_types) | set(stores)
+    local_names.update(
+        n.name for n in _walk_own(body) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    )
+
+    def local_value_type(value: ast.expr | None) -> str:
+        typ = value_type(value, param_types)
+        if typ.startswith("@call:") and typ[6:].split(".", 1)[0] in local_names:
+            return ""
+        return typ
+
     item_types = {name: typ for name, typ in item_types.items() if not stores[name]}
     for node in _walk_own(body):
         if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and stores[node.target.id] == 1:
@@ -1817,7 +1834,7 @@ def local_types(
     for node in _walk_own(body):
         if isinstance(node, ast.Assign):
             # A bare alias (`x = dep`) stays unknown: `dep` may be rebound before it.
-            typ = "" if isinstance(node.value, ast.Name) else value_type(node.value, param_types)
+            typ = "" if isinstance(node.value, ast.Name) else local_value_type(node.value)
             for t in node.targets:
                 if isinstance(t, ast.Name):
                     bind(t.id, typ)
@@ -1829,7 +1846,7 @@ def local_types(
                     and not any(isinstance(val, ast.Starred) for val in node.value.elts)
                 ):
                     for elt, val in zip(t.elts, node.value.elts, strict=True):
-                        val_typ = "" if isinstance(val, ast.Name) else value_type(val, param_types)
+                        val_typ = "" if isinstance(val, ast.Name) else local_value_type(val)
                         bind(elt.id, val_typ)
                 else:
                     for n in ast.walk(t):

@@ -698,6 +698,7 @@ class _Collector(ast.NodeVisitor):
                 constant_return=constant,
                 property_value=pyfacts.property_value(node) if self.class_stack else "",
                 call_result=result,
+                return_type=pyfacts.annotation_type(node.returns),
                 return_kind=kind,
                 returns_only_none=(qual not in self.mod.symbols and pyfacts.returns_only_none(node)),
                 returns_plain_value=(

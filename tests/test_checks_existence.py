@@ -3153,6 +3153,38 @@ def test_wc105_uses_annotated_property_return_type(repo, decorator_import, decor
     assert "`total()`" in f.hint
 
 
+def test_wc105_uses_annotated_project_function_return_type(repo):
+    repo.write(
+        {
+            "app/cart.py": "class Cart:\n    def total(self):\n        return 0\n\ndef load_cart() -> Cart | None:\n    return Cart()\n",
+            "app/shop.py": "from app.cart import load_cart\n\ncart = load_cart()\ncart.totl()\n",
+        }
+    )
+    (finding,) = findings_for(repo.check(), "WC105")
+    assert "`cart.totl`" in finding.message
+    assert "`total()`" in finding.hint
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "def load_cart():\n    return Cart()\n",
+        "@decorate\ndef load_cart() -> Cart:\n    return Cart()\n",
+        "async def load_cart() -> Cart:\n    return Cart()\n",
+        "def load_cart() -> Cart:\n    yield Cart()\n",
+    ],
+    ids=["unannotated", "decorated", "async", "generator"],
+)
+def test_wc105_function_return_type_near_misses_stay_silent(repo, definition):
+    repo.write(
+        {
+            "app/cart.py": "class Cart:\n    def total(self):\n        return 0\n\n" + definition,
+            "app/shop.py": "from app.cart import load_cart\n\ncart = load_cart()\ncart.totl()\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
 _CART = "class Cart:\n    def total(self):\n        return 0\n"
 
 
