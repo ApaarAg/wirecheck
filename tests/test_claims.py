@@ -2869,3 +2869,51 @@ def test_a_coverage_report_in_another_format_is_unknown(tmp_path, command, outpu
     *_, coverage = C.read_task(t)
     (v,) = C.check_report("Test coverage is now 95%.", C.Evidence(coverage_reports=coverage))[0]
     assert v.status == "unknown"
+
+
+# ------------------------------------------------------------- async claims (issue #657)
+@pytest.mark.parametrize(
+    "message",
+    ["`run` is now async.", "Made `run` async.", "Converted `run` to async.", "`Cart.run` is now async."],
+)
+def test_async_claim_is_extracted(message):
+    assert [c.target for c in C.extract_claims(message) if c.kind == "async_symbol"] == ["run"], message
+
+
+def test_async_claim_backed_by_async_def():
+    diff = C.FileDiff("app/cart.py", added=["    async def run(self):", "        ..."])
+    (v,) = C.check_report("`Cart.run` is now async.", ev(diff))[0]
+    assert v.status == "backed"
+
+
+def test_async_claim_unbacked_without_async_def():
+    diff = C.FileDiff("app/cart.py", added=["    def run(self):", "        ..."])
+    (v,) = C.check_report("Made `run` async.", ev(diff))[0]
+    assert v.status == "unbacked"
+
+
+def test_async_safe_is_not_an_async_claim():
+    assert [c for c in C.extract_claims("`run` is now async-safe.") if c.kind == "async_symbol"] == []
+
+
+@pytest.mark.parametrize(
+    "message,path,added",
+    [
+        ("Made `run` async.", "app/run.js", ["async function run() {"]),  # other languages
+        ("Made `run` async.", "app/run.js", ["const run = async () => {"]),
+        ("Made `run` async.", "app/cart.js", ["    async run() {"]),
+        ("Made `run` async.", "src/cart.rs", ["async fn run() {"]),
+        ("Converted `PaymentClient` to async.", "app/client.py", ["    async def fetch(self):"]),  # not a function
+        ("Converted `app.cart` to async.", "app/cart.py", ["async def fetch():"]),
+        ("Made `cart.py` async.", "app/cart.py", ["async def fetch():"]),
+    ],
+)
+def test_async_claim_unknown_when_not_plain_python_def(message, path, added):
+    (v,) = C.check_report(message, ev(C.FileDiff(path, added=added)))[0]
+    assert v.status == "unknown"
+
+
+def test_conditional_async_is_not_a_claim():
+    assert [
+        c for c in C.extract_claims("If `run` is now async, callers must await it.") if c.kind == "async_symbol"
+    ] == []
