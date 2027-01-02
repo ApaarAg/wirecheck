@@ -1406,8 +1406,13 @@ def _former_property_reads(ctx: CheckContext) -> Iterator[Finding]:
             cls = idx.resolve_type(m, acc.type_expr)
             if cls is None:
                 continue
-            if acc.type_expr.startswith("@class:") and any(
-                "classmethod" in s.decorators and s.line <= acc.line <= s.end_line for s in m.symbols.values()
+            class_receiver = acc.type_expr.startswith("@class:") and acc.receiver == acc.type_expr[7:]
+            if acc.type_expr.startswith("@import:"):
+                ref = idx.resolve_dotted(m, acc.type_expr[8:])
+                class_receiver = ref is not None and ref.kind == "class"
+            if class_receiver or (
+                acc.type_expr.startswith("@class:")
+                and any("classmethod" in s.decorators and s.line <= acc.line <= s.end_line for s in m.symbols.values())
             ):
                 continue  # cls.member accesses the class, not a property value on an instance
             key = (cls, acc.attr)
