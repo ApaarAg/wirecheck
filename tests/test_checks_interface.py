@@ -1325,6 +1325,26 @@ def test_wc202_classmethod_to_instance_keeps_instance_calls(tmp_path):
     assert not findings_for(repo.check(), "WC202")
 
 
+@pytest.mark.parametrize(
+    ("declaration", "reported"),
+    [("global save", True), ("nonlocal save", False), ("pass", False)],
+)
+def test_wc201_global_in_a_nested_function_means_the_project_function(repo, declaration, reported):
+    repo.write(
+        {
+            "app/cart.py": (
+                "def save(a, b=1): ...\n\n\n"
+                "def outer(save):\n"
+                "    def inner():\n"
+                f"        {declaration}\n"
+                "        return save(1, 2, 3)\n\n"
+                "    return inner\n"
+            )
+        }
+    )
+    assert bool(findings_for(repo.check(), "WC201")) is reported
+
+
 def test_wc202_classmethod_kind_change_detected_without_parameter_rename(tmp_path):
     before = "class Cart:\n    @classmethod\n    def create(cls, n):\n        return n\n"
     after = "class Cart:\n    def create(cls, n):\n        return n\n"

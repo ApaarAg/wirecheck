@@ -438,6 +438,7 @@ class _Scope:
         "binds",
         "unsafe",
         "declared_global",
+        "declared_nonlocal",
         "deleted",
     )
 
@@ -451,7 +452,8 @@ class _Scope:
         self.assigned: set[str] = set()  # names that anything else binds here
         self.binds: dict[str, int] = {}  # name -> the first line here that binds it
         self.unsafe: set[str] = set()  # bound inside a loop or a `try`, so a later read may not be the first pass
-        self.declared_global: set[str] = set()  # `global`/`nonlocal` names: a read of one is not this scope's local
+        self.declared_global: set[str] = set()
+        self.declared_nonlocal: set[str] = set()
         self.deleted: set[str] = set()  # `del name` targets
 
     def binder(self, name: str) -> _Scope | None:
@@ -459,8 +461,13 @@ class _Scope:
         scope: _Scope | None = self
         class_visible = True  # a class body sees its own names, the scopes nested in it do not
         while scope is not None:
-            if name in scope.bound and (scope.kind != "class" or class_visible):
-                return scope
+            if scope.kind != "class" or class_visible:
+                if name in scope.bound:
+                    return scope
+                if name in scope.declared_global:
+                    while scope.parent is not None:
+                        scope = scope.parent
+                    return scope if name in scope.bound else None
             class_visible = class_visible and scope.kind == "block"
             scope = scope.parent
         return None
@@ -1451,7 +1458,7 @@ class _Collector(ast.NodeVisitor):
     def visit_Nonlocal(self, node: ast.Nonlocal) -> None:
         for name in node.names:
             self._scope_bind(name, node.lineno)
-            self._binding_scope().declared_global.add(name)
+            self._binding_scope().declared_nonlocal.add(name)
 
     def visit_MatchAs(self, node: ast.MatchAs) -> None:
         if node.name:
@@ -1810,6 +1817,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         and use.line < scope.binds[use.name]
         and use.name not in scope.unsafe
         and use.name not in scope.declared_global
+        and use.name not in scope.declared_nonlocal
         and use.name not in scope.deleted
     ]
     # Only now is every scope complete: a name may be bound below the line that uses it.
