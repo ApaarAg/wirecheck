@@ -198,7 +198,7 @@ def test_member_accesses_on_typed_receivers():
     assert acc[("client", "post")].type_expr == "HttpClient"
     assert acc[("notifier", "ping")].type_expr == "Notifier"
     assert acc[("maybe", "get")].type_expr == "Cache"
-    assert ("other", "anything") not in acc  # result of a plain function call: unknown
+    assert acc[("other", "anything")].type_expr == "@call:make_thing"  # the index resolves only project functions
     assert acc[("self", "missing_attr")].call is None
 
 
