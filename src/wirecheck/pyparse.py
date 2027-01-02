@@ -491,6 +491,7 @@ class _Collector(ast.NodeVisitor):
         self.containers: set[str] = set()  # names that mean a container with one item type
         self.module_rebound: set[str] = set()
         self.class_stack: list[str] = []
+        self.conditional_class_depth = 0
         self.constructor_receiver = ""
         self.instance_constructor_receiver = ""
         self.func_depth = 0
@@ -647,8 +648,8 @@ class _Collector(ast.NodeVisitor):
         if self.order_loop_depth or self.order_try_depth:
             scope.unsafe.add(name)
 
-    def _bind(self, name: str, line: int, imported: bool = False) -> None:
-        if self._at_top and name in self.mod.classes:
+    def _bind(self, name: str, line: int, imported: bool = False, *, class_definition: bool = False) -> None:
+        if self._at_top and not class_definition and name in self.mod.classes:
             self.mod.classes[name].dynamic = True  # a repeated definition or `Cart = wrap(Cart)` is not certain
         self._scope_bind(name, line, imported)
         if self._at_top:
@@ -811,7 +812,7 @@ class _Collector(ast.NodeVisitor):
         self._add_function(node)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        self._bind(node.name, node.lineno)
+        self._bind(node.name, node.lineno, class_definition=True)
         if self.func_depth == 0 and not self.class_stack:
             self.mod.symbols[node.name] = Symbol(
                 name=node.name,
@@ -826,8 +827,11 @@ class _Collector(ast.NodeVisitor):
                 has_docstring=_has_docstring(node),
             )
             info = pyfacts.class_info(node)
-            if node.name in self.mod.classes:
-                info.dynamic = True  # two definitions may leave either class at runtime
+            if node.name in self.mod.classes and self.conditional_class_depth:
+                self.mod.classes[node.name].dynamic = True
+                info.dynamic = True  # either conditional definition may be the one that runs
+            elif self.conditional_class_depth:
+                info.dynamic = True
             self.mod.classes[node.name] = info
         self._docstring_markers(node)
         for deco in node.decorator_list:
@@ -1332,6 +1336,7 @@ class _Collector(ast.NodeVisitor):
         before_body_guards = set(self.guarded_paths)
         incoming_cwd = self.cwd_changed
         self.guarded_paths |= pos_guards
+        self.conditional_class_depth += 1
         for stmt in node.body:
             self.visit(stmt)
         body_cwd = self.cwd_changed
@@ -1350,6 +1355,7 @@ class _Collector(ast.NodeVisitor):
         self.guarded_paths |= neg_guards
         for stmt in node.orelse:
             self.visit(stmt)
+        self.conditional_class_depth -= 1
         else_cwd = self.cwd_changed
         self.guarded_paths = before_else_guards
         self.cwd_changed = body_cwd or else_cwd

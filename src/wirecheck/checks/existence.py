@@ -1796,7 +1796,7 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
             if not ctx.is_new_line(m, acc.line) or acc.attr.startswith("__"):
                 continue
             after_super = acc.type_expr.startswith("@super:")
-            class_access = acc.type_expr.startswith("@class:") or (
+            class_access = (acc.type_expr.startswith("@class:") and acc.receiver == acc.type_expr[7:]) or (
                 acc.type_expr.startswith("@import:")
                 and (ref := idx.resolve_dotted(m, acc.type_expr[8:])) is not None
                 and ref.kind == "class"
